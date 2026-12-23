@@ -1,0 +1,109 @@
+namespace gfs_win;
+
+/// Windows DPAPI 调用失败时的错误码（GetLastError）。保证非 0。
+@derive(Copy, Eq, Show)
+pub struct DpapiError { pub code: u32 }
+
+pub shareable extern service WinCrypt {
+    priv fn crypt_protect_raw(
+        in_blob: u64,
+        descr: u64,
+        entropy: u64,
+        reserved: u64,
+        prompt: u64,
+        flags: u32,
+        out_blob: u64,
+    ) -> i32 = "CryptProtectData";
+    priv fn crypt_unprotect_raw(
+        in_blob: u64,
+        descr: u64,
+        entropy: u64,
+        reserved: u64,
+        prompt: u64,
+        flags: u32,
+        out_blob: u64,
+    ) -> i32 = "CryptUnprotectData";
+    priv fn local_alloc_raw(flags: u32, bytes: std.ffi.CSize) -> u64 = "LocalAlloc";
+    priv fn local_free_raw(mem: u64) -> u64 = "LocalFree";
+    priv fn get_last_error_raw() -> u32 = "GetLastError";
+    priv fn move_to_addr(dst: u64, @ptr src: [u8], n: std.ffi.CSize) = "RtlMoveMemory";
+    priv fn move_from_addr(@ptr mut dst: [u8], src: u64, n: std.ffi.CSize) = "RtlMoveMemory";
+    priv fn move_words_to_addr(dst: u64, @ptr src: [u64], n: std.ffi.CSize) = "RtlMoveMemory";
+    priv fn move_addr_to_words(@ptr mut dst: [u64], src: u64, n: std.ffi.CSize) = "RtlMoveMemory";
+}
+
+priv const LMEM_ZEROINIT: u32 = 0x0040u32
+priv const CRYPTPROTECT_UI_FORBIDDEN_FLAG: u32 = 0x10u32
+
+priv fn alloc_scratch(bytes: u64) -> u64 needs { WinCrypt } fails { DpapiError } {
+    let sz: u64 = if bytes == 0u64 { 1u64 } else { bytes }
+    let p: u64 = WinCrypt.local_alloc_raw(LMEM_ZEROINIT, std.ffi.CSize.from_u64(sz))
+    if p == 0u64 {
+        fail DpapiError { code: non_zero_err(WinCrypt.get_last_error_raw()) }
+    }
+    p
+}
+
+priv fn free_scratch(p: u64) needs { WinCrypt } {
+    if p != 0u64 {
+        let _ = WinCrypt.local_free_raw(p)
+    }
+}
+
+priv fn non_zero_err(code: u32) -> u32 {
+    if code == 0u32 { 1u32 } else { code }
+}
+
+/// 在 C 堆构造临时 DATA_BLOB 并调用 DPAPI，再把结果拷回 Blood 的 Vec<u8>。
+/// 为什么不用 std.Unsafe 或 C shim：DATA_BLOB 内含裸指针 pbData，通过 LocalAlloc 分配 C 堆块拿到 u64 地址，
+/// 再用 RtlMoveMemory 在两个方向拷贝结构体和字节切片，全程只用类型化的 @ptr 指针参数即可安全跨越 FFI。
+fn dpapi_call(input: [u8], protect: bool) -> Vec<u8> needs { WinCrypt } fails { DpapiError } {
+    let in_struct: u64 = alloc_scratch(16u64)?
+    defer free_scratch(in_struct)
+    let out_struct: u64 = alloc_scratch(16u64)?
+    defer free_scratch(out_struct)
+    let src_bytes: u64 = alloc_scratch(input.len())?
+    defer free_scratch(src_bytes)
+    if !input.is_empty() {
+        WinCrypt.move_to_addr(src_bytes, input, std.ffi.CSize.from_u64(input.len()))
+    }
+    // x64 小端下 DATA_BLOB 布局为 { u32 cbData; u32 pad=0; u64 pbData }，恰好对应两个 u64 字。
+    let in_words: Vec<u64> = [input.len() & 0xffffffffu64, src_bytes]
+    WinCrypt.move_words_to_addr(in_struct, in_words.view_of(), std.ffi.CSize.from_u64(16u64))
+
+    let ok: i32 = if protect {
+        WinCrypt.crypt_protect_raw(in_struct, 0u64, 0u64, 0u64, 0u64, CRYPTPROTECT_UI_FORBIDDEN_FLAG, out_struct)
+    } else {
+        WinCrypt.crypt_unprotect_raw(in_struct, 0u64, 0u64, 0u64, 0u64, CRYPTPROTECT_UI_FORBIDDEN_FLAG, out_struct)
+    }
+    if ok == 0i32 {
+        fail DpapiError { code: non_zero_err(WinCrypt.get_last_error_raw()) }
+    }
+
+    let out_words: Vec<u64> = [0u64, 0u64]
+    let mut_words: [u64] = std.buf.slice_mut<u64>(mut out_words.items, 0u64, 2u64)
+    WinCrypt.move_addr_to_words(mut mut_words, out_struct, std.ffi.CSize.from_u64(16u64))
+    let cb: u64 = out_words[0] & 0xffffffffu64
+    let pb: u64 = out_words[1]
+    defer free_scratch(pb)
+
+    let out: Vec<u8> = Vec.filled<u8>(cb, 0u8)
+    if cb > 0u64 {
+        if pb == 0u64 {
+            fail DpapiError { code: 13u32 }
+        }
+        let dst: [u8] = std.buf.slice_mut<u8>(mut out.items, 0u64, cb)
+        WinCrypt.move_from_addr(mut dst, pb, std.ffi.CSize.from_u64(cb))
+    }
+    out
+}
+
+/// DPAPI CryptProtectData（CRYPTPROTECT_UI_FORBIDDEN，无 entropy），产出与 GPUI 一致的原始密文 blob。
+pub fn dpapi_protect(input: [u8]) -> Vec<u8> needs { WinCrypt } fails { DpapiError } {
+    dpapi_call(input, true)?
+}
+
+/// DPAPI CryptUnprotectData（CRYPTPROTECT_UI_FORBIDDEN，无 entropy）。
+pub fn dpapi_unprotect(input: [u8]) -> Vec<u8> needs { WinCrypt } fails { DpapiError } {
+    dpapi_call(input, false)?
+}

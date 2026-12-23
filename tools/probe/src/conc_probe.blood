@@ -1,0 +1,183 @@
+namespace gfs_probe;
+
+priv struct ConcJob {
+    seq: u64,
+    gen: u64,
+}
+
+priv struct ConcEvent {
+    seq: u64,
+    gen: u64,
+}
+
+@derive(Copy, Eq)
+priv enum ConcMsg { Tick }
+
+@derive(Copy)
+priv struct ConcUiState {
+    ticks: u64 = 0u64,
+    applied: u64 = 0u64,
+    dropped_stale: u64 = 0u64,
+    gen: u64 = 1u64,
+}
+
+/// worker 常驻循环：每个 Job 在 worker 线程内做真实 HTTPS + DPAPI 往返，把结果投递回 UI 通道。
+/// 使用 `recv_timeout` 轮询取消令牌，保证停止信号到达后 worker 在超时窗口内及时退出。
+fn conc_worker_loop(jobs: std.sync.Channel<ConcJob>, events: std.sync.Channel<ConcEvent>, stop: std.tasks.CancelToken) needs {
+    std.tasks.Tasks, gfs_core.GfsHttp, gfs_win.WinCrypt,
+} {
+    while !stop.is_cancelled() {
+        match jobs.recv_timeout(30_000_000u64) {
+            .Ok(job) => {
+                // 模拟慢任务基线，确保能观测到 UI 在后台忙期间持续帧更新。
+                std.tasks.sleep(std.time.millis(200)) ?? ()
+                let http_ok = false
+                let r: Result<gfs_core.GfsHttpResp, gfs_core.GfsHttpError> = try gfs_core.GfsHttp.send(gfs_core.GfsHttpReq.get("/rate_limit", ""))
+                match r {
+                    .Ok(resp) => http_ok = resp.status == 200u16,
+                    .Err(_) => (),
+                }
+                let plain: Vec<u8> = std.bytes.of_str("worker-dpapi-${job.seq}")
+                let d_ok: bool = try {
+                    let sealed = gfs_win.dpapi_protect(plain)?
+                    let opened = gfs_win.dpapi_unprotect(sealed)?
+                    opened == plain
+                } catch {
+                    _ => false,
+                }
+                let _ = http_ok
+                let _ = d_ok
+                // 无论单次外网请求是否成功都必须回传完成事件：事件是否被采用由 UI 的代际规则决定。
+                let _ = events.send(ConcEvent { seq: job.seq, gen: job.gen })
+            },
+            .Err(e) => match e {
+                .Closed => break,
+                .Timeout => (),
+            },
+        }
+    }
+}
+
+fn conc_shell(_s: ConcUiState, mut sh: ui.app.Shell<ui.app.Main, ConcMsg>) {
+    sh.window(ui.app.MAIN, "conc", 320.0, 200.0)
+    sh.every("pump", std.time.millis(30), .Tick)
+}
+
+fn conc_draw(_w: ui.app.Main, s: ConcUiState, mut v: ui.View<ConcMsg>) {
+    v.text("t", "ticks=${s.ticks} applied=${s.applied}", ui.StyleId.none())
+}
+
+fn conc_on(mut s: ConcUiState, move m: ConcMsg, mut _cmds: ui.Cmds<ConcMsg>) {
+    match move m {
+        .Tick => s.ticks += 1u64,
+    }
+}
+
+pub fn conc_probe_run() -> u64 needs { std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, ui.WindowHost, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, http.ClientReactorCtrl, gfs_win.WinCrypt } {
+    let jobs = std.sync.Channel.new<ConcJob>(16)
+    let events = std.sync.Channel.new<ConcEvent>(64)
+    let stop_src = std.tasks.CancelSource.new()
+
+    let summary: ConcUiState = scope {
+        let stop_tok = stop_src.token()
+        let worker_task = fork {
+            provide {
+                std.sys.SystemFs,
+                std.sys.Net.Live,
+                std.sys.Dns.Live,
+                std.sys.Clock.Live,
+                std.sys.Poll.Live,
+                std.sys.Random.Live,
+                std.sys.TlsRoots.Live,
+                http.DnsLookup,
+                http.Client.Reactor(http.ClientReactorConfig.default()),
+            } {
+                provide { gfs_desktop.GfsHttpLive, gfs_win.WinCrypt } {
+                    conc_worker_loop(jobs, events, stop_tok)
+                }
+            }
+        }
+
+        let st = ConcUiState {}
+        let r = ui.app.Runner.open_headless<ui.app.Main, ConcMsg>(.Scale1x)
+        let t_start = std.sys.Clock.now().to_i64()
+
+        // 先投递 gen=1 任务，让 worker 忙碌一会儿后切换代际到 gen=2。
+        let _ = jobs.send(ConcJob { seq: 1u64, gen: 1u64 })
+        pump_until(mut r, mut st, events, t_start, 120i64)
+
+        // 模拟 Token 切换/重新加载：递增代际并下发 gen=2 任务。
+        st.gen = 2u64
+        let _ = jobs.send(ConcJob { seq: 2u64, gen: 2u64 })
+        let _ = jobs.send(ConcJob { seq: 3u64, gen: 2u64 })
+
+        // 推进 UI 直到两个 gen=2 事件被应用（或超时 15s 判失败）。
+        while st.applied < 2u64 {
+            let now_ms = (std.sys.Clock.now().to_i64() - t_start) / 1000000i64
+            if now_ms > 15_000i64 { break }
+            let alive = r.next(mut st, conc_shell, conc_draw, conc_on)
+            drain_conc_events(events, mut st)
+            if !alive { break }
+        }
+        // 再额外跑一段确认 UI 持续响应。
+        pump_until(mut r, mut st, events, t_start, (std.sys.Clock.now().to_i64() - t_start) / 1000000i64 + 200i64)
+        let snap = st
+        r.close()
+        stop_src.cancel()
+        let _ = std.tasks.Task.join_ok(move worker_task)
+        snap
+    }
+
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move events)
+    stop_src.close()
+
+    std.sys.Stdio.write_out(
+        "M0.4 summary: ticks=${summary.ticks} applied=${summary.applied} dropped_stale=${summary.dropped_stale}\n"
+    ) ?? ()
+
+    let f: u64 = 0u64
+    if summary.dropped_stale >= 1u64 {
+        std.sys.Stdio.write_out("  PASS: 旧代际 session 的迟到结果被 UI 丢弃\n") ?? ()
+    } else {
+        std.sys.Stdio.write_out("  FAIL: 未观察到代际过滤事件\n") ?? ()
+        f += 1u64
+    }
+    if summary.applied >= 2u64 {
+        std.sys.Stdio.write_out("  PASS: worker 内 HTTP + DPAPI 完成并回传当前代际结果\n") ?? ()
+    } else {
+        std.sys.Stdio.write_out("  FAIL: 当前代际结果未全部回传（worker 网络或代际逻辑异常）\n") ?? ()
+        f += 1u64
+    }
+    if summary.ticks >= 8u64 {
+        std.sys.Stdio.write_out("  PASS: HTTP/DPAPI/睡眠期间 UI every 定时器持续响应（未被阻塞）\n") ?? ()
+    } else {
+        std.sys.Stdio.write_out("  FAIL: UI tick 次数过少，疑似被后台任务阻塞\n") ?? ()
+        f += 1u64
+    }
+    f
+}
+
+fn pump_until(mut r: ui.app.Runner<ui.app.Main, ConcMsg>, mut s: ConcUiState, events: std.sync.Channel<ConcEvent>, t_start: i64, until_ms: i64) needs {
+    std.sys.Clock, ui.WindowHost,
+} {
+    while true {
+        let now_ms = (std.sys.Clock.now().to_i64() - t_start) / 1000000i64
+        if now_ms >= until_ms { break }
+        let alive = r.next(mut s, conc_shell, conc_draw, conc_on)
+        drain_conc_events(events, mut s)
+        if !alive { break }
+    }
+}
+
+fn drain_conc_events(events: std.sync.Channel<ConcEvent>, mut s: ConcUiState) {
+    let batch: Vec<ConcEvent> = []
+    let _ = std.sync.Channel.drain(events, mut batch)
+    for ev in batch {
+        if ev.gen != s.gen {
+            s.dropped_stale += 1u64
+        } else {
+            s.applied += 1u64
+        }
+    }
+}

@@ -1,0 +1,46 @@
+namespace gfs_win;
+
+test "dpapi round trips arbitrary bytes including NUL and 0xff" {
+    provide { WinCrypt } {
+        let plain: Vec<u8> = [0u8, 255u8, 128u8, 1u8, 2u8, 3u8, 104u8, 105u8, 0u8]
+        let sealed = dpapi_protect(plain)?
+        assert sealed.len() > plain.len()
+        assert sealed != plain
+        let opened = dpapi_unprotect(sealed)?
+        assert opened == plain
+    }
+}
+
+test "dpapi empty payload round trips" {
+    provide { WinCrypt } {
+        let empty: Vec<u8> = []
+        let sealed = dpapi_protect(empty)?
+        assert sealed.len() > 0u64
+        let opened = dpapi_unprotect(sealed)?
+        assert opened.len() == 0u64
+    }
+}
+
+test "dpapi blob uses the standard Windows provider GUID prefix" {
+    provide { WinCrypt } {
+        let plain: Vec<u8> = std.bytes.of_str("github-fork-sync")
+        let sealed = dpapi_protect(plain)?
+        assert sealed.len() > 32u64
+        // 01 00 00 00 d0 8c 9d df 01 15 d1 11 8c 7a 00 c0 4f c2 97 eb
+        let prefix: Vec<u8> = [1u8, 0u8, 0u8, 0u8, 0xd0, 0x8c, 0x9d, 0xdf, 1u8, 0x15, 0xd1, 0x11, 0x8c, 0x7a, 0u8, 0xc0, 0x4f, 0xc2, 0x97, 0xeb]
+        assert sealed[0..20] == prefix
+    }
+}
+
+test "dpapi rejects corrupted input and reports non-zero error code" {
+    provide { WinCrypt } {
+        let junk: Vec<u8> = [9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8]
+        let err_code: u32 = try {
+            let _ = dpapi_unprotect(junk)?
+            0u32
+        } catch {
+            DpapiError { code } => code
+        }
+        assert err_code != 0u32
+    }
+}

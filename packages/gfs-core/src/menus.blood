@@ -1,0 +1,212 @@
+namespace gfs_core;
+
+// ============================================================================
+// 表头/行右键菜单模型与文案（对应参考端 gfs-session::menus）
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum MenuIcon {
+    SortAscending,
+    SortDescending,
+    EyeOff,
+    MoveHorizontal,
+    Columns3,
+    RotateCcw,
+    PanelRight,
+    SquareArrowOutUpRight,
+    Copy,
+    RefreshCw,
+    Check,
+    CheckCheck,
+    GitFork,
+}
+
+pub enum TableMenuAction {
+    ShowDetail(u64),
+    OpenUrl(str),
+    Copy(str),
+    Check(u64),
+    ToggleSync { id: u64, checked: bool },
+    Sync(u64),
+    SelectAll(bool),
+    Sort { key: SortKey, descending: bool },
+    ToggleColumn(str),
+    FitColumn(str),
+    SetAutoWidth(bool),
+    ToggleFullWidth,
+    ResetColumns,
+}
+
+pub struct TableMenuItem {
+    pub label: str = "",
+    pub icon: Option<MenuIcon> = .None,
+    pub checked: bool = false,
+    pub disabled: bool = false,
+    pub separator: bool = false,
+    pub hint: Option<str> = .None,
+    pub children: Vec<TableMenuItem> = [],
+    pub action: Option<TableMenuAction> = .None,
+}
+
+pub fn TableMenuItem.action(label: str, action: TableMenuAction) -> TableMenuItem {
+    TableMenuItem { label: label.clone(), action: .Some(action.clone()) }
+}
+
+pub fn TableMenuItem.group(label: str, children: Vec<TableMenuItem>) -> TableMenuItem {
+    TableMenuItem { label: label.clone(), children: children.clone() }
+}
+
+pub fn TableMenuItem.separator() -> TableMenuItem {
+    TableMenuItem { separator: true }
+}
+
+pub fn TableMenuItem.with_icon(it: TableMenuItem, icon: MenuIcon) -> TableMenuItem {
+    TableMenuItem { label: it.label.clone(), icon: .Some(icon), checked: it.checked, disabled: it.disabled, separator: it.separator, hint: it.hint.clone(), children: it.children.clone(), action: it.action.clone() }
+}
+
+pub fn TableMenuItem.with_checked(it: TableMenuItem, checked: bool) -> TableMenuItem {
+    TableMenuItem { label: it.label.clone(), icon: it.icon, checked, disabled: it.disabled, separator: it.separator, hint: it.hint.clone(), children: it.children.clone(), action: it.action.clone() }
+}
+
+pub fn TableMenuItem.with_disabled(it: TableMenuItem, disabled: bool) -> TableMenuItem {
+    TableMenuItem { label: it.label.clone(), icon: it.icon, checked: it.checked, disabled, separator: it.separator, hint: it.hint.clone(), children: it.children.clone(), action: it.action.clone() }
+}
+
+pub struct TableMenu {
+    pub items: Vec<TableMenuItem> = [],
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub open_sub: Option<u64> = .None,
+}
+
+priv fn copy_item(label: str, text: str) -> TableMenuItem {
+    TableMenuItem.action(label, TableMenuAction.Copy(text.clone()))
+}
+
+/// 表头右键菜单：排序、隐藏、列宽自适应、选择列、自动宽度、全宽与重置。
+pub fn header_items(session: Session, key: str) -> Vec<TableMenuItem> {
+    let layout = session.settings.value.repo_table
+    let items: Vec<TableMenuItem> = []
+    match sort_key_for(key) {
+        .Some(sort) => {
+            items.push(TableMenuItem.action("升序排列", TableMenuAction.Sort { key: sort, descending: false }).with_icon(.SortAscending))
+            items.push(TableMenuItem.action("降序排列", TableMenuAction.Sort { key: sort, descending: true }).with_icon(.SortDescending))
+            items.push(TableMenuItem.separator())
+        },
+        .None => (),
+    }
+    items.push(
+        TableMenuItem.action("隐藏“${column_label(key)}”列", TableMenuAction.ToggleColumn(key.clone()))
+            .with_icon(.EyeOff)
+            .with_disabled(key == "name")
+    )
+    items.push(TableMenuItem.action("自动调整此列宽度", TableMenuAction.FitColumn(key.clone())).with_icon(.MoveHorizontal))
+    items.push(TableMenuItem.separator())
+
+    let columns: Vec<TableMenuItem> = []
+    for column in repo_column_keys() {
+        columns.push(
+            TableMenuItem.action(column_label(column), TableMenuAction.ToggleColumn(column.clone()))
+                .with_checked(!layout_is_hidden(layout, column))
+                .with_disabled(column == "name")
+        )
+    }
+    items.push(TableMenuItem.group("选择列...", columns).with_icon(.Columns3))
+    items.push(TableMenuItem.action("自动宽度", TableMenuAction.SetAutoWidth(!layout.auto_width)).with_checked(layout.auto_width))
+    items.push(
+        TableMenuItem.action("全宽", TableMenuAction.ToggleFullWidth)
+            .with_checked(layout.full_width)
+            .with_disabled(!layout.auto_width)
+    )
+    items.push(TableMenuItem.action("恢复默认列", TableMenuAction.ResetColumns).with_icon(.RotateCcw))
+    items
+}
+
+/// 行右键菜单：详情、打开、复制子菜单、检查、同步与批量勾选。
+pub fn row_items(session: Session, row: RepoRow, column: Option<str>, status: Option<RepoStatus>, now_secs: i64) -> Vec<TableMenuItem> {
+    let id = row.id
+    let sync_selected = session.is_sync_selected(id)
+    let items: Vec<TableMenuItem> = []
+    let detail_same: bool = match session.detail_id {
+        .Some(d) => d == id,
+        .None => false,
+    }
+    items.push(TableMenuItem.action("查看详情", TableMenuAction.ShowDetail(id)).with_icon(.PanelRight).with_checked(detail_same))
+    items.push(TableMenuItem.action("在浏览器中打开", TableMenuAction.OpenUrl(row.html_url.clone())).with_icon(.SquareArrowOutUpRight))
+    items.push(TableMenuItem.separator())
+
+    let copies: Vec<TableMenuItem> = []
+    copies.push(copy_item("仓库名称", row.name.clone()))
+    copies.push(copy_item("完整名称", row.full_name.clone()))
+    copies.push(copy_item("仓库地址", row.html_url.clone()))
+    if !row.description.is_empty() {
+        copies.push(copy_item("描述", row.description.clone()))
+    }
+    match row.homepage {
+        .Some(hp) => copies.push(copy_item("主页", hp.clone())),
+        .None => (),
+    }
+    match column {
+        .Some(key) => match cell_text(row, key, now_secs, status) {
+            .Some(pair) => {
+                if !pair.1.is_empty() {
+                    copies.push(copy_item("当前列（${pair.0}）", pair.1))
+                }
+            },
+            .None => (),
+        },
+        .None => (),
+    }
+    copies.push(TableMenuItem.separator())
+    copies.push(copy_item("全部信息", repo_details_text(row, status)))
+    items.push(TableMenuItem.group("复制", copies).with_icon(.Copy))
+    items.push(TableMenuItem.separator())
+
+    let busy: bool = session.checking || session.syncing
+    items.push(TableMenuItem.action("检查状态", TableMenuAction.Check(id)).with_icon(.RefreshCw).with_disabled(busy))
+    let toggle_label: str = if sync_selected { "移出同步选择" } else { "加入同步选择" }
+    items.push(
+        TableMenuItem.action(toggle_label, TableMenuAction.ToggleSync { id, checked: !sync_selected })
+            .with_icon(.Check)
+            .with_checked(sync_selected)
+            .with_disabled(!row.fork)
+    )
+    items.push(
+        TableMenuItem.action("同步此仓库", TableMenuAction.Sync(id))
+            .with_icon(.GitFork)
+            .with_disabled(!row.fork || busy)
+    )
+    items.push(TableMenuItem.separator())
+    let all_selected = session.all_visible_selected()
+    items.push(
+        TableMenuItem.action("全选当前结果", TableMenuAction.SelectAll(!all_selected))
+            .with_icon(.CheckCheck)
+            .with_checked(all_selected)
+            .with_disabled(session.view.len() == 0u64)
+    )
+    items.push(
+        TableMenuItem.action("清除当前结果的勾选", TableMenuAction.SelectAll(false))
+            .with_icon(.CheckCheck)
+            .with_disabled(session.sync_selected.len() == 0u64)
+    )
+    items
+}
+
+/// 菜单高度：4px 内边距 + 每项 30px（分隔项 1px + 上下各 4px 外边距）。
+pub fn menu_height(items: [TableMenuItem]) -> f32 {
+    let h: f32 = 8.0
+    for it in items {
+        if it.separator { h += 9.0 } else { h += 30.0 }
+    }
+    h
+}
+
+/// 菜单项相对面板顶部的位置（供子菜单定位）。
+pub fn item_top(items: [TableMenuItem], index: u64) -> f32 {
+    let h: f32 = 4.0
+    for i in 0..items.len {
+        if i >= index { break }
+        if items[i].separator { h += 9.0 } else { h += 30.0 }
+    }
+    h
+}

@@ -1,0 +1,215 @@
+namespace gfs_desktop;
+
+// ============================================================================
+// 界面渲染（纯函数；FakeShell 可直接驱动）
+// ============================================================================
+
+fn st_text(color: ui.Color, fs: f32, pt: f32, face: u8) -> ui.Style {
+    ui.Style { color: .Some(color), font: ui.Font.sized(pt * fs, face) }
+}
+
+fn st_text_aligned(color: ui.Color, fs: f32, pt: f32, face: u8, align: ui.TextAlign) -> ui.Style {
+    ui.Style { color: .Some(color), font: ui.Font.aligned(pt * fs, face, align) }
+}
+
+fn st_button(bg: ui.Color, hover_bg: ui.Color, fg: ui.Color, radius: f32, fs: f32, pt: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(hover_bg)
+        color: .Some(fg)
+        radius
+        font: ui.Font.sized(pt * fs, ui.FACE_MEDIUM)
+    }
+}
+
+fn st_field(bg: ui.Color, border: ui.Color, fg: ui.Color, radius: f32, fs: f32, pt: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(bg)
+        color: .Some(fg)
+        border_w: 1.0
+        border: .Some(border)
+        radius
+        pad: ui.Insets { left: 10.0, top: 6.0, right: 10.0, bottom: 6.0 }
+        font: ui.Font.sized(pt * fs, ui.FACE_REGULAR)
+    }
+}
+
+fn st_card(p: Palette, radius: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(p.surface1)
+        border_w: 1.0
+        border: .Some(p.hairline)
+        radius
+    }
+}
+
+fn st_row(col: ui.Color, hover: ui.Color, radius: f32) -> ui.Style {
+    ui.Style { bg: .Some(col), hover_bg: .Some(hover), radius, clip_children: true }
+}
+
+fn theme_of(s: AppState) -> ui.tokens.Theme {
+    if s.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+}
+
+pub fn app_draw(_win: ui.app.Main, s: AppState, mut v: ui.View<Msg>) {
+    let p = resolve_palette(s.session.settings.value.skin, s.dark)
+    let fs = s.session.settings.value.font_scale
+    let root_st = v.style(ui.Style { bg: .Some(p.canvas) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root_st }, |mut v| {
+        v.col("base", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            draw_titlebar(s, p, fs, mut v)
+            v.row("body", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                draw_nav(s, p, fs, mut v)
+                v.col("main", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                    match s.session.page {
+                        .Repos => draw_repos_page(s, p, fs, mut v),
+                        .Tokens => draw_tokens_page(s, p, fs, mut v),
+                        .Settings => draw_settings_page(s, p, fs, mut v),
+                    }
+                    draw_statusbar(s, p, fs, mut v)
+                })
+            })
+        })
+        draw_overlays(s, p, fs, mut v)
+        draw_shortcuts(s, mut v)
+    })
+}
+
+fn draw_shortcuts(s: AppState, mut v: ui.View<Msg>) {
+    let _ = s
+    let ctrl = ui.Mods { ctrl: true }
+    let ctrl_shift = ui.Mods { ctrl: true, shift: true }
+    v.key(.Char { ch: 102u32 }, ctrl, Msg.FocusSearch)
+    v.key(.Char { ch: 97u32 }, ctrl, Msg.SelectAllVisible)
+    v.key(.Char { ch: 98u32 }, ctrl, Msg.ToggleDetails)
+    v.key(.Char { ch: 49u32 }, ctrl, Msg.Nav(.Repos))
+    v.key(.Char { ch: 50u32 }, ctrl, Msg.Nav(.Tokens))
+    v.key(.Char { ch: 51u32 }, ctrl, Msg.Nav(.Settings))
+    v.key(.Char { ch: 99u32 }, ctrl, Msg.DetailCopy(false))
+    v.key(.Char { ch: 99u32 }, ctrl_shift, Msg.DetailCopy(true))
+    v.key(.Escape, ui.Mods {}, Msg.Escape)
+}
+
+fn draw_titlebar(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let tb_st = v.style(ui.Style { bg: .Some(p.canvas) })
+    v.row("titlebar", ui.Box { w: .Fill, h: .Fixed { pt: 48.0 }, align: .Center, style: tb_st }, |mut v| {
+        let brand_st = v.style(ui.Style { bg: .Some(p.canvas) })
+        v.row("brand", ui.Box { w: .Fixed { pt: 190.0 }, h: .Fill, align: .Center, gap: 9.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 6.0, bottom: 0.0 }, style: brand_st }, |mut v| {
+            let logo_st = v.style(st_text_aligned(p.ink, fs, 15.0, ui.FACE_BOLD, ui.TextAlign.Center))
+            v.text_box("logo", "⑂", .Fixed { pt: 26.0 }, .Fixed { pt: 26.0 }, logo_st)
+            let title_st = v.style(st_text(p.ink, fs, 13.5, ui.FACE_SEMIBOLD))
+            v.text("apptitle", "GitHub Fork 同步", title_st)
+        })
+        let center_st = v.style(ui.Style { bg: .Some(p.canvas) })
+        v.row("center", ui.Box { w: .Fill, h: .Fill, align: .Center, style: center_st }, |mut v| {
+            if s.session.page is .Repos {
+                v.spacer("sl", .Fill, .Fixed { pt: 0.0 })
+                let sw = gfs_core.clamp_f32(s.window_w * 0.3, 180.0, 480.0)
+                let search_st = v.style(st_field(p.surface1, p.hairline_strong, p.ink, 8.0, fs, 13.0))
+                let spec = ui.FieldSpec {
+                    w: .Fixed { pt: sw }
+                    h: .Fixed { pt: 32.0 }
+                    style: search_st
+                    font: .Some(ui.Font.sized(13.0 * fs, ui.FACE_REGULAR))
+                }
+                v.field("search", "搜索仓库…", s.search_text, spec, |move value: str| -> Msg { Msg.SearchChanged(value) })
+                v.spacer("sr", .Fill, .Fixed { pt: 0.0 })
+            } else {
+                v.spacer("drag", .Fill, .Fill)
+            }
+        })
+        let cap_st = v.style(ui.Style { bg: .Some(p.canvas) })
+        v.row("caption", ui.Box { w: .Fixed { pt: 178.0 }, h: .Fixed { pt: 48.0 }, align: .Center, style: cap_st }, |mut v| {
+            let icon_st = v.style(st_button(p.canvas, p.hover, p.ink2, 0.0, fs, 14.0))
+            let close_st = v.style(st_button(p.canvas, p.red, p.ink2, 0.0, fs, 14.0))
+            v.button_box("theme-btn", "◐", .Fixed { pt: 40.0 }, .Fixed { pt: 48.0 }, icon_st, Msg.ThemeToggle)
+            v.button_box("min-btn", "—", .Fixed { pt: 46.0 }, .Fixed { pt: 48.0 }, icon_st, Msg.CaptionMin)
+            let max_glyph = if s.maximized { "❐" } else { "□" }
+            v.button_box("max-btn", max_glyph, .Fixed { pt: 46.0 }, .Fixed { pt: 48.0 }, icon_st, Msg.CaptionMax)
+            v.button_box("close-btn", "✕", .Fixed { pt: 46.0 }, .Fixed { pt: 48.0 }, close_st, Msg.CaptionClose)
+        })
+    })
+    let line_st = v.style(ui.Style { bg: .Some(p.hairline) })
+    v.rect("titlebar-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+}
+
+fn draw_nav(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let expanded = s.session.nav_expanded
+    let nw: f32 = if expanded { 184.0 } else { 48.0 }
+    let nav_st = v.style(ui.Style {
+        bg: .Some(p.surface1)
+        pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 8.0 }
+    })
+    v.col("nav", ui.Box { w: .Fixed { pt: nw }, h: .Fill, gap: 4.0, style: nav_st }, |mut v| {
+        let toggle_glyph = if expanded { "«  收起" } else { "»" }
+        let toggle_st = v.style(st_button(p.surface1, p.hover, p.ink2, 7.0, fs, 12.5))
+        v.button_box("nav-toggle", toggle_glyph, .Fill, .Fixed { pt: 36.0 }, toggle_st, Msg.NavToggle)
+        v.spacer("gap1", .Fixed { pt: 0.0 }, .Fixed { pt: 4.0 })
+
+        nav_item(s, p, fs, .Repos, "▤", "仓库", mut v)
+        nav_item(s, p, fs, .Tokens, "⚿", "令牌", mut v)
+        nav_item(s, p, fs, .Settings, "⚙", "设置", mut v)
+        v.spacer("grow", .Fill, .Fill)
+
+        if expanded {
+            let lab_st = v.style(st_text(p.ink3, fs, 11.0, ui.FACE_REGULAR))
+            v.text("tolabel", "当前 Token", lab_st)
+            let name: str = match s.session.active_token_name() { .Some(n) => n, .None => "未选择 Token" }
+            let tst = v.style(st_button(p.control, p.control_hover, p.ink, 7.0, fs, 12.5))
+            v.button_box("token-switch", "⚿ ${name} ▾", .Fill, .Fixed { pt: 34.0 }, tst, Msg.TokenMenuToggle)
+        } else {
+            let tst = v.style(st_button(p.control, p.control_hover, p.ink, 7.0, fs, 14.0))
+            v.button_box("token-switch", "⚿", .Fill, .Fixed { pt: 34.0 }, tst, Msg.TokenMenuToggle)
+        }
+    })
+    let line_st = v.style(ui.Style { bg: .Some(p.hairline) })
+    v.rect("nav-line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: line_st })
+}
+
+fn nav_item(s: AppState, p: Palette, fs: f32, page: gfs_core.Page, glyph: str, label: str, mut v: ui.View<Msg>) {
+    let active: bool = match s.session.page {
+        .Repos => page is .Repos,
+        .Tokens => page is .Tokens,
+        .Settings => page is .Settings,
+    }
+    let expanded = s.session.nav_expanded
+    let bg: ui.Color = if active { p.control_checked } else { p.surface1 }
+    let fg: ui.Color = if active { p.accent_ink } else { p.ink2 }
+    let st = v.style(st_button(bg, p.hover, fg, 7.0, fs, 13.0))
+    let text: str = if expanded { "${glyph}  ${label}" } else { "${glyph}" }
+    let key = "nav-${gfs_core.page_key(page)}"
+    v.button_box(key, text, .Fill, .Fixed { pt: 36.0 }, st, Msg.Nav(page))
+    if active { v.describe(ui.SELECTED, label) }
+}
+
+fn draw_statusbar(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let sb = s.session.statusbar()
+    let st = v.style(ui.Style {
+        bg: .Some(p.surface1)
+        pad: ui.Insets { left: 12.0, top: 5.0, right: 12.0, bottom: 5.0 }
+    })
+    v.row("statusbar", ui.Box { w: .Fill, h: .Fixed { pt: status_bar_height(s.session.settings.value.font_scale) }, align: .Center, gap: 14.0, style: st }, |mut v| {
+        let dim = v.style(st_text(p.ink2, fs, 12.0, ui.FACE_REGULAR))
+        let token_text: str = match sb.token { .Some(n) => "令牌：${n}", .None => "未选择令牌" }
+        v.text("sb-token", token_text, dim)
+        v.text("sb-repos", "仓库 ${sb.repos} · Fork ${sb.forks}", dim)
+        v.text("sb-selected", "已选 ${sb.selected}", dim)
+        v.spacer("sb-grow", .Fill, .Fixed { pt: 0.0 })
+        if sb.progress_text.is_some() {
+            let ptext: str = match sb.progress_text { .Some(t) => t, .None => "" }
+            let pst = v.style(st_text(p.accent_ink, fs, 12.0, ui.FACE_MEDIUM))
+            v.text("sb-progress", ptext, pst)
+            let track_st = v.style(ui.Style { bg: .Some(p.control), radius: 2.0 })
+            v.row("sb-bar", ui.Box { w: .Fixed { pt: 120.0 }, h: .Fixed { pt: 4.0 }, align: .Center, style: track_st }, |mut v| {
+                let fill_w: f32 = 120.0 * gfs_core.clamp_f32(sb.progress_share, 0.0, 1.0)
+                if fill_w > 0.5 {
+                    let fill_st = v.style(ui.Style { bg: .Some(p.accent), radius: 2.0 })
+                    v.rect("sb-fill", ui.Box { w: .Fixed { pt: fill_w }, h: .Fixed { pt: 4.0 }, style: fill_st })
+                }
+            })
+        }
+        v.text("sb-conc", "并发 ${sb.concurrency}", dim)
+    })
+    let line_st = v.style(ui.Style { bg: .Some(p.hairline) })
+    v.rect("sb-line", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: line_st })
+}

@@ -1,0 +1,537 @@
+namespace gfs_desktop;
+
+// ============================================================================
+// 令牌页、设置页与覆盖层（对话框/菜单/Toast）
+// ============================================================================
+
+pub fn draw_tokens_page(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let page_st = v.style(ui.Style { pad: ui.Insets.all(12.0), fade_enter: true })
+    v.col("tokens-page", ui.Box { w: .Fill, h: .Fill, style: page_st, gap: 10.0 }, |mut v| {
+        let h1_st = v.style(st_text(p.ink, fs, 26.0, ui.FACE_BOLD))
+        let sub_st = v.style(st_text(p.ink2, fs, 13.0, ui.FACE_REGULAR))
+        v.col("tokens-header", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.text("title", "令牌", h1_st)
+            v.text("sub", "管理 GitHub Personal Access Token（DPAPI 加密存储，不落明文）", sub_st)
+        })
+        v.scroll("tokens-scroll", ui.Box { w: .Fill, h: .Fill, gap: 14.0 }, |mut v| {
+            // 新增/编辑表单
+            let card_st = v.style(st_card(p, p.shape.panel_radius))
+            let editing = s.session.editing_token.is_some()
+            let form_title: str = if editing { "编辑令牌" } else { "新增令牌" }
+            let sec_title = v.style(st_text(p.ink, fs, 14.0, ui.FACE_SEMIBOLD))
+            let lab_st = v.style(st_text(p.ink2, fs, 12.0, ui.FACE_REGULAR))
+            let field_st = v.style(st_field(p.surface2, p.hairline_strong, p.ink, 7.0, fs, 13.0))
+            let sec_st = v.style(st_button(p.control, p.control_hover, p.ink, 7.0, fs, 12.5))
+            let pri_st = v.style(st_button(p.action, p.action_hover, p.on_action, 7.0, fs, 12.5))
+            v.col("token-form", ui.Box { w: .Fill, h: .Hug, style: card_st, pad: ui.Insets.all(16.0), gap: 10.0 }, |mut v| {
+                v.text("ftitle", form_title, sec_title)
+                v.row("fields", ui.Box { w: .Fill, h: .Hug, gap: 12.0, align: .End }, |mut v| {
+                    v.col("fname-wrap", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug, gap: 4.0 }, |mut v| {
+                        v.text("fname-lab", "名称", lab_st)
+                        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st, font: .Some(ui.Font.sized(13.0 * fs, ui.FACE_REGULAR)) }
+                        v.field("token-name", "令牌名称", s.token_name, spec, |move value: str| -> Msg { Msg.TokenNameChanged(value) })
+                    })
+                    v.col("fval-wrap", ui.Box { w: .Fixed { pt: 360.0 }, h: .Hug, gap: 4.0 }, |mut v| {
+                        v.text("fval-lab", "Token", lab_st)
+                        let spec = ui.FieldSpec { w: .Fill, h: .Fixed { pt: 34.0 }, style: field_st, font: .Some(ui.Font.sized(13.0 * fs, ui.FACE_REGULAR)), masked: !s.form_reveal }
+                        v.field("token-value", "GitHub Token", s.token_value, spec, |move value: str| -> Msg { Msg.TokenValueChanged(value) })
+                    })
+                    let rev_label: str = if s.form_reveal { "隐藏" } else { "显示" }
+                    v.button_box("form-reveal", rev_label, .Fixed { pt: 72.0 }, .Fixed { pt: 34.0 }, sec_st, Msg.TokenFormReveal)
+                    let save_label: str = if editing { "保存修改" } else { "保存令牌" }
+                    v.button_box("tok-save", save_label, .Fixed { pt: 92.0 }, .Fixed { pt: 34.0 }, pri_st, Msg.TokenSave)
+                    if editing {
+                        v.button_box("tok-cancel", "取消", .Fixed { pt: 64.0 }, .Fixed { pt: 34.0 }, sec_st, Msg.TokenCancel)
+                    }
+                })
+            })
+            // 令牌列表
+            let tokens = s.session.vault.tokens
+            v.col("token-list", ui.Box { w: .Fill, h: .Hug, style: card_st, pad: ui.Insets.all(8.0), gap: 0.0 }, |mut v| {
+                if tokens.len() == 0u64 {
+                    let dim = v.style(st_text(p.ink2, fs, 13.0, ui.FACE_REGULAR))
+                    v.col("tok-empty", ui.Box { w: .Fill, h: .Fixed { pt: 64.0 }, align: .Center, justify: .Center }, |mut v| {
+                        v.text("te", "还没有 Token。添加一个 GitHub Personal Access Token 以加载仓库。", dim)
+                    })
+                } else {
+                    let active_id: str = match s.session.vault.active_id { .Some(a) => a.clone(), .None => "" }
+                    let revealed: str = match s.session.revealed_token { .Some(r) => r.clone(), .None => "" }
+                    let name_st = v.style(st_text(p.ink, fs, 13.0, ui.FACE_SEMIBOLD))
+                    let val_st = v.style(st_text(p.ink2, fs, 12.0, ui.FACE_REGULAR))
+                    let badge_st = v.style(st_text(p.accent_ink, fs, 11.5, ui.FACE_MEDIUM))
+                    let row_bg = v.style(st_row(p.surface1, p.hover, 6.0))
+                    let btn_st = v.style(st_button(p.control, p.control_hover, p.ink, 6.0, fs, 12.0))
+                    let danger_st = v.style(st_button(p.control, p.urgent, p.ink, 6.0, fs, 12.0))
+                    for i in 0..tokens.len() {
+                        let t = tokens[i]
+                        let id = t.id.clone()
+                        let name = t.name.clone()
+                        let is_active = id == active_id
+                        let shown = id == revealed
+                        let shown_val: str = if shown { t.value.clone() } else { gfs_core.mask_token(t.value) }
+                        let key = "tok-${i}"
+                        v.row_at("tok-row-set", i + 10u64, ui.Box { w: .Fill, h: .Fixed { pt: 50.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: row_bg }, |mut v| {
+                            v.col("info", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+                                v.row("nameline", ui.Box { h: .Hug, align: .Center, gap: 6.0 }, |mut v| {
+                                    v.text("tn", name, name_st)
+                                    if is_active { v.text("tb", "当前", badge_st) }
+                                })
+                                v.text("tv", shown_val, val_st)
+                            })
+                            if !is_active {
+                                let idc = id.clone()
+                                v.button_box("t-act", "设为当前", .Fixed { pt: 82.0 }, .Fixed { pt: 30.0 }, btn_st, Msg.TokenActivate(idc))
+                            } else {
+                                let idc = id.clone()
+                                let cur_st = v.style(st_button(p.control_checked, p.control_hover, p.accent_ink, 6.0, fs, 12.0))
+                                v.button_box("t-act-cur", "已启用", .Fixed { pt: 82.0 }, .Fixed { pt: 30.0 }, cur_st, Msg.TokenActivate(idc))
+                                v.describe(ui.SELECTED, "当前 Token")
+                            }
+                            let idr = id.clone()
+                            let rev_lab: str = if shown { "隐藏" } else { "显示" }
+                            v.button_box("t-rev", rev_lab, .Fixed { pt: 60.0 }, .Fixed { pt: 30.0 }, btn_st, Msg.TokenReveal(idr))
+                            let ide = id.clone()
+                            v.button_box("t-edit", "编辑", .Fixed { pt: 60.0 }, .Fixed { pt: 30.0 }, btn_st, Msg.TokenEdit(ide))
+                            let idd = id.clone()
+                            v.button_box("t-del", "删除", .Fixed { pt: 60.0 }, .Fixed { pt: 30.0 }, danger_st, Msg.TokenDelete(idd))
+                        })
+                        let _ = key
+                    }
+                }
+            })
+        })
+    })
+}
+
+fn setting_row(title: str, hint: str, p: Palette, fs: f32, mut v: ui.View<Msg>, control: |mut ui.View<Msg>| -> ()) {
+    let title_st = v.style(st_text(p.ink, fs, 13.5, ui.FACE_SEMIBOLD))
+    let hint_st = v.style(st_text(p.ink3, fs, 12.0, ui.FACE_REGULAR))
+    v.row("srow", ui.Box { w: .Fill, h: .Fixed { pt: 62.0 }, align: .Center, gap: 16.0, pad: ui.Insets { left: 16.0, top: 0.0, right: 16.0, bottom: 0.0 } }, |mut v| {
+        v.col("srow-text", ui.Box { w: .Fixed { pt: 280.0 }, h: .Hug, gap: 2.0 }, |mut v| {
+            v.text("st", title, title_st)
+            v.text("sh", hint, hint_st)
+        })
+        v.row("srow-ctl", ui.Box { w: .Fill, h: .Hug, align: .Center, justify: .End, gap: 6.0 }, |mut v| {
+            control(mut v)
+        })
+    })
+}
+
+fn choice_button(key: str, label: str, active: bool, p: Palette, fs: f32, msg: Msg, mut v: ui.View<Msg>) {
+    let bg = if active { p.control_checked } else { p.control }
+    let fg = if active { p.accent_ink } else { p.ink2 }
+    let st = v.style(st_button(bg, p.control_hover, fg, p.shape.control_radius, fs, 12.5))
+    let w: f32 = if label.len > 4u64 { 96.0 } else { 72.0 }
+    v.button_box(key, label, .Fixed { pt: w }, .Fixed { pt: 30.0 }, st, msg.clone())
+    if active { v.describe(ui.CHECKED, label) }
+}
+
+pub fn draw_settings_page(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let page_st = v.style(ui.Style { pad: ui.Insets.all(12.0), fade_enter: true })
+    v.col("settings-page", ui.Box { w: .Fill, h: .Fill, style: page_st, gap: 10.0 }, |mut v| {
+        let h1_st = v.style(st_text(p.ink, fs, 26.0, ui.FACE_BOLD))
+        let sub_st = v.style(st_text(p.ink2, fs, 13.0, ui.FACE_REGULAR))
+        v.col("settings-header", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+            v.text("title", "设置", h1_st)
+            v.text("sub", "外观、字号、并发与关于信息", sub_st)
+        })
+        v.scroll("settings-scroll", ui.Box { w: .Fill, h: .Fill, gap: 16.0 }, |mut v| {
+            let card_st = v.style(st_card(p, p.shape.panel_radius))
+            let sec_lab = v.style(st_text(p.ink2, fs, 12.0, ui.FACE_MEDIUM))
+            let sep_st = v.style(ui.Style { bg: .Some(p.hairline) })
+            let theme = s.session.settings.value.theme
+            let skin = s.session.settings.value.skin
+            let scale = s.session.settings.value.font_scale
+            let conc = s.session.settings.value.concurrency
+
+            v.col("sec-general", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                v.text("lab", "通用", sec_lab)
+                v.col("general-card", ui.Box { w: .Fill, h: .Hug, style: card_st, gap: 0.0 }, |mut v| {
+                    setting_row("皮肤", "切换整套色彩、圆角与图形语言", p, fs, mut v) { mut v =>
+                        choice_button("sk-default", "默认", skin is .Default, p, fs, Msg.SkinPick(.Default), mut v)
+                        choice_button("sk-mono", "Mono", skin is .Mono, p, fs, Msg.SkinPick(.Mono), mut v)
+                    }
+                    v.rect("sep1", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                    setting_row("外观", "跟随系统或固定亮/暗主题", p, fs, mut v) { mut v =>
+                        choice_button("th-system", "跟随系统", theme is .System, p, fs, Msg.ThemePick(.System), mut v)
+                        choice_button("th-light", "浅色", theme is .Light, p, fs, Msg.ThemePick(.Light), mut v)
+                        choice_button("th-dark", "深色", theme is .Dark, p, fs, Msg.ThemePick(.Dark), mut v)
+                    }
+                    v.rect("sep2", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                    setting_row("字号缩放", "调整整个界面的字号与布局比例", p, fs, mut v) { mut v =>
+                        let s100 = (scale - 1.0).abs() < 0.01
+                        let s110 = (scale - 1.1).abs() < 0.01
+                        let s125 = (scale - 1.25).abs() < 0.01
+                        choice_button("fs-100", "100%", s100, p, fs, Msg.FontPick(1.0), mut v)
+                        choice_button("fs-110", "110%", s110, p, fs, Msg.FontPick(1.1), mut v)
+                        choice_button("fs-125", "125%", s125, p, fs, Msg.FontPick(1.25), mut v)
+                    }
+                    v.rect("sep3", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                    setting_row("检查并发", "检查与同步时同时请求的仓库数量", p, fs, mut v) { mut v =>
+                        choice_button("cc-2", "2", conc == 2u64, p, fs, Msg.ConcurrencyPick(2u64), mut v)
+                        choice_button("cc-4", "4", conc == 4u64, p, fs, Msg.ConcurrencyPick(4u64), mut v)
+                        choice_button("cc-8", "8", conc == 8u64, p, fs, Msg.ConcurrencyPick(8u64), mut v)
+                    }
+                    v.rect("sep4", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                    let browser_label: str = match s.session.settings.value.open_browser {
+                        .Some(exe) => {
+                            let found = exe.clone()
+                            for b in s.browsers {
+                                if b.exe == exe { found = b.name.clone() }
+                            }
+                            found
+                        },
+                        .None => "系统默认浏览器",
+                    }
+                    setting_row("外部链接", "仓库地址、主页与文档用哪个浏览器打开", p, fs, mut v) { mut v =>
+                        let st = v.style(st_button(p.control, p.control_hover, p.ink, p.shape.control_radius, fs, 12.5))
+                        v.button_box("browser-choice", "${browser_label} ▾", .Fixed { pt: 220.0 }, .Fixed { pt: 30.0 }, st, Msg.BrowserMenuOpen)
+                    }
+                })
+            })
+
+            v.col("sec-about", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                v.text("lab", "关于", sec_lab)
+                v.col("about-card", ui.Box { w: .Fill, h: .Hug, style: card_st, pad: ui.Insets.all(16.0), gap: 8.0 }, |mut v| {
+                    let t1 = v.style(st_text(p.ink, fs, 14.0, ui.FACE_SEMIBOLD))
+                    let t2 = v.style(st_text(p.ink2, fs, 12.5, ui.FACE_REGULAR))
+                    let t3 = v.style(st_text(p.warn, fs, 12.0, ui.FACE_REGULAR))
+                    v.text("about-title", "GitHub Fork 同步 0.1.0 · 纯 Blood 实现", t1)
+                    v.text("about-desc", "界面与网络传输均在 Blood 内完成（pkg/ui + pkg/http + pkg/tls），本地 Token 使用 Windows DPAPI 加密。", t2)
+                    v.text("about-warn", "安全提示：pkg/http 与 pkg/tls 为 pre-alpha、未经审计，仅 TLS 1.3 / IPv4 / 无代理，禁止用于生产环境。", t3)
+                    v.text("about-data", "数据兼容：默认与 GPUI 端共用 %APPDATA%\\github-fork-sync 下的 settings.json 与 tokens.dat；可用 GFS_CONFIG_DIR / GFS_LOG_DIR 覆盖。", t2)
+                    let doc_st = v.style(st_button(p.control, p.control_hover, p.accent_ink, 7.0, fs, 12.0))
+                    let docs_url = "https://docs.github.com/en/rest/repos/repos#sync-a-fork-branch-with-the-upstream-repository"
+                    v.button_box("about-docs", "上游同步 API 文档 ↗", .Fixed { pt: 220.0 }, .Fixed { pt: 30.0 }, doc_st, Msg.DetailOpen(docs_url))
+                })
+            })
+        })
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 覆盖层
+// ---------------------------------------------------------------------------
+
+pub fn draw_overlays(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    if s.session.table_menu.is_some() {
+        draw_table_menu(s, p, fs, mut v)
+    }
+    if s.session.token_menu_open {
+        draw_token_menu(s, p, fs, mut v)
+    }
+    if s.browser_menu_open {
+        draw_browser_menu(s, p, fs, mut v)
+    }
+    if s.session.dialog.is_some() {
+        draw_dialog(s, p, fs, mut v)
+    }
+    if s.session.toast.is_some() {
+        draw_toast(s, p, fs, mut v)
+    }
+}
+
+fn menu_panel_style(p: Palette) -> ui.Style {
+    ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.surface1)
+        border_w: 1.0
+        border: .Some(p.hairline_strong)
+        radius: p.shape.menu_radius
+        pad: ui.Insets.all(4.0)
+        shadow_blur: 14.0
+        shadow_dy: 6.0
+        shadow_alpha: 0.24
+    }
+}
+
+fn menu_item_style(p: Palette, disabled: bool) -> ui.Style {
+    let fg: ui.Color = if disabled { p.ink3 } else { p.ink }
+    ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.hover)
+        color: .Some(fg)
+        radius: p.shape.menu_item_radius
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    }
+}
+
+fn menu_sep_style(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.hairline) }
+}
+
+fn menu_item_label(item: gfs_core.TableMenuItem) -> str {
+    let check: str = if item.checked { "✓ " } else { "  " }
+    let arrow: str = if item.children.len() > 0u64 { "  ›" } else { "" }
+    "${check}${item.label}${arrow}"
+}
+
+fn draw_table_menu(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let menu: gfs_core.TableMenu = match s.session.table_menu {
+        .Some(m) => m.clone(),
+        .None => return,
+    }
+    let panel_w: f32 = 244.0
+    let mh = gfs_core.menu_height(menu.items.view_of())
+    let px = gfs_core.clamp_f32(menu.x, 8.0, gfs_core.max_f32(8.0, s.window_w - panel_w - 8.0))
+    let py = gfs_core.clamp_f32(menu.y, 8.0, gfs_core.max_f32(8.0, s.window_h - mh - 8.0))
+    let overlay_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    let panel_st = v.style(menu_panel_style(p))
+    v.stack("ctx-menu", ui.Box { w: .Fill, h: .Fill, style: overlay_st }, |mut v| {
+        v.key(.Escape, ui.Mods {}, Msg.MenuClose)
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("menu-backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(Msg.MenuClose)
+        v.decorative()
+        // 主菜单
+        v.col("menu-layer", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.spacer("mtop", .Fixed { pt: 0.0 }, .Fixed { pt: py })
+            v.row("mrow", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                v.spacer("mleft", .Fixed { pt: px }, .Fixed { pt: 0.0 })
+                v.col("mpanel", ui.Box { w: .Fixed { pt: panel_w }, h: .Hug, style: panel_st, gap: 0.0 }, |mut v| {
+                    for i in 0..menu.items.len() {
+                        let it = menu.items[i].clone()
+                        if it.separator {
+                            let sep_st = v.style(menu_sep_style(p))
+                            v.col("sep-pad", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 } }, |mut v| {
+                                v.rect("sep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                            })
+                        } else {
+                            let ist = v.style(menu_item_style(p, it.disabled))
+                            let label = menu_item_label(it.clone())
+                            let row_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+                            v.row_ix(i + 100u64, ui.Box { w: .Fill, h: .Fixed { pt: 30.0 }, style: row_st }, |mut v| {
+                                v.button_box("mi", label, .Fill, .Fixed { pt: 30.0 }, ist, Msg.MenuClick { index: i, sub: false })
+                            })
+                            if it.children.len() > 0u64 {
+                                v.on_input { move e =>
+                                    match e.kind {
+                                        ui.InputKind.Move => .Send(Msg.MenuHover(i)),
+                                        _ => .Pass,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                })
+                v.spacer("mright", .Fill, .Fixed { pt: 0.0 })
+            })
+            v.spacer("mbottom", .Fixed { pt: 0.0 }, .Fill)
+        })
+        // 子菜单
+        match menu.open_sub {
+            .Some(open_ix) => {
+                if open_ix < menu.items.len() && menu.items[open_ix].children.len() > 0u64 {
+                    let children = menu.items[open_ix].children.clone()
+                    let ch = gfs_core.menu_height(children.view_of())
+                    let sx = gfs_core.clamp_f32(px + panel_w + 2.0, 8.0, gfs_core.max_f32(8.0, s.window_w - panel_w - 8.0))
+                    let sy0 = py + gfs_core.item_top(menu.items.view_of(), open_ix)
+                    let sy = gfs_core.clamp_f32(sy0, 8.0, gfs_core.max_f32(8.0, s.window_h - ch - 8.0))
+                    v.col("sub-layer", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                        v.spacer("stop", .Fixed { pt: 0.0 }, .Fixed { pt: sy })
+                        v.row("srow", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                            v.spacer("sleft", .Fixed { pt: sx }, .Fixed { pt: 0.0 })
+                            v.col("spanel", ui.Box { w: .Fixed { pt: panel_w }, h: .Hug, style: panel_st, gap: 0.0 }, |mut v| {
+                                for j in 0..children.len() {
+                                    let it = children[j].clone()
+                                    if it.separator {
+                                        let sep_st = v.style(menu_sep_style(p))
+                                        v.col("ssep-pad", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 4.0, top: 4.0, right: 4.0, bottom: 4.0 } }, |mut v| {
+                                            v.rect("ssep", ui.Box { w: .Fill, h: .Fixed { pt: 1.0 }, style: sep_st })
+                                        })
+                                    } else {
+                                        let ist = v.style(menu_item_style(p, it.disabled))
+                                        let label = menu_item_label(it.clone())
+                                        v.button_box("smi", label, .Fill, .Fixed { pt: 30.0 }, ist, Msg.MenuClick { index: j, sub: true })
+                                    }
+                                }
+                            })
+                            v.spacer("sright", .Fill, .Fixed { pt: 0.0 })
+                        })
+                        v.spacer("sbottom", .Fixed { pt: 0.0 }, .Fill)
+                    })
+                }
+            },
+            .None => (),
+        }
+    })
+}
+
+fn draw_token_menu(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let overlay_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    let panel_st = v.style(menu_panel_style(p))
+    let px = if s.session.nav_expanded { 192.0 } else { 56.0 }
+    let panel_h: f32 = 56.0 + 34.0 * s.session.vault.tokens.len().to_f32()
+    let py = gfs_core.max_f32(56.0, s.window_h - panel_h - 44.0)
+    v.stack("token-menu", ui.Box { w: .Fill, h: .Fill, style: overlay_st }, |mut v| {
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("tm-backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(Msg.TokenMenuClose)
+        v.decorative()
+        v.col("tm-layer", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.spacer("tm-top", .Fixed { pt: 0.0 }, .Fixed { pt: py })
+            v.row("tm-row", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                v.spacer("tm-left", .Fixed { pt: px }, .Fixed { pt: 0.0 })
+                v.col("tm-panel", ui.Box { w: .Fixed { pt: 240.0 }, h: .Hug, style: panel_st, gap: 2.0 }, |mut v| {
+                    let lab = v.style(st_text(p.ink3, fs, 11.5, ui.FACE_MEDIUM))
+                    v.text_box("tm-title", "切换 Token", .Fill, .Fixed { pt: 24.0 }, lab)
+                    if s.session.vault.tokens.len() == 0u64 {
+                        let dim = v.style(st_text(p.ink2, fs, 12.5, ui.FACE_REGULAR))
+                        v.text("tm-none", "还没有 Token", dim)
+                    } else {
+                        let active_id: str = match s.session.vault.active_id { .Some(a) => a.clone(), .None => "" }
+                        let item_st = v.style(menu_item_style(p, false))
+                        for i in 0..s.session.vault.tokens.len() {
+                            let t = s.session.vault.tokens[i]
+                            let is_active = t.id == active_id
+                            let mark: str = if is_active { "✓ " } else { "  " }
+                            let id = t.id.clone()
+                            v.button_box("tm-item", "${mark}${t.name}", .Fill, .Fixed { pt: 32.0 }, item_st, Msg.TokenActivate(id))
+                        }
+                    }
+                })
+                v.spacer("tm-right", .Fill, .Fixed { pt: 0.0 })
+            })
+            v.spacer("tm-bottom", .Fixed { pt: 0.0 }, .Fill)
+        })
+    })
+}
+
+fn draw_browser_menu(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let overlay_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()) })
+    let panel_st = v.style(menu_panel_style(p))
+    let panel_w: f32 = 280.0
+    let px = gfs_core.max_f32(8.0, s.window_w - panel_w - 24.0)
+    let panel_h: f32 = 62.0 + 34.0 * (s.browsers.len() + 1u64).to_f32()
+    let py = gfs_core.clamp_f32(456.0, 8.0, gfs_core.max_f32(8.0, s.window_h - panel_h - 14.0))
+    let current: Option<str> = s.session.settings.value.open_browser.clone()
+    v.stack("browser-menu", ui.Box { w: .Fill, h: .Fill, style: overlay_st }, |mut v| {
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("bm-backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(Msg.BrowserMenuClose)
+        v.decorative()
+        v.col("bm-layer", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.spacer("bm-top", .Fixed { pt: 0.0 }, .Fixed { pt: py })
+            v.row("bm-row", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                v.spacer("bm-left", .Fill, .Fixed { pt: 0.0 })
+                v.col("bm-panel", ui.Box { w: .Fixed { pt: panel_w }, h: .Hug, style: panel_st, gap: 2.0 }, |mut v| {
+                    let lab = v.style(st_text(p.ink3, fs, 11.5, ui.FACE_MEDIUM))
+                    v.text_box("bm-title", "外部链接浏览器", .Fill, .Fixed { pt: 24.0 }, lab)
+                    let item_st = v.style(menu_item_style(p, false))
+                    let def_mark: str = match current { .None => "✓ ", .Some(_) => "  " }
+                    v.button_box("bm-default", "${def_mark}系统默认浏览器", .Fill, .Fixed { pt: 32.0 }, item_st, Msg.BrowserPick(.None))
+                    for i in 0..s.browsers.len() {
+                        let b = s.browsers[i]
+                        if b.exe.is_empty() { continue }
+                        let matched: bool = match current { .Some(c) => c == b.exe, .None => false }
+                        let mark: str = if matched { "✓ " } else { "  " }
+                        let exe = b.exe.clone()
+                        v.button_box("bm-item", "${mark}${b.name}", .Fill, .Fixed { pt: 32.0 }, item_st, Msg.BrowserPick(.Some(exe)))
+                    }
+                })
+                v.spacer("bm-right", .Fixed { pt: 24.0 }, .Fixed { pt: 0.0 })
+            })
+            v.spacer("bm-bottom", .Fixed { pt: 0.0 }, .Fill)
+        })
+    })
+}
+
+fn draw_dialog(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let dialog: gfs_core.Dialog = match s.session.dialog {
+        .Some(d) => d.clone(),
+        .None => return,
+    }
+    let title = dialog.title()
+    let confirm_label = dialog.confirm_label()
+    let danger = dialog.danger()
+    let overlay_st = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(p.scrim) })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: true
+        bg: .Some(p.surface1)
+        border_w: 1.0
+        border: .Some(p.hairline_strong)
+        radius: p.shape.panel_radius
+        pad: ui.Insets.all(20.0)
+        shadow_blur: 18.0
+        shadow_dy: 8.0
+        shadow_alpha: 0.28
+    })
+    v.stack("dialog", ui.Box { w: .Fill, h: .Fill, style: overlay_st }, |mut v| {
+        v.key(.Escape, ui.Mods {}, Msg.DialogClose)
+        let backdrop_st = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+        v.rect("dlg-backdrop", ui.Box { w: .Fill, h: .Fill, style: backdrop_st })
+        v.on_click(Msg.DialogClose)
+        v.decorative()
+        v.col("dlg-center", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+            v.spacer("dtop", .Fixed { pt: 0.0 }, .Fill)
+            v.row("dmid", ui.Box { w: .Fill, h: .Hug }, |mut v| {
+                v.spacer("dleft", .Fill, .Fixed { pt: 0.0 })
+                let title_st = v.style(st_text(p.ink, fs, 16.0, ui.FACE_SEMIBOLD))
+                let body_st = v.style(st_text(p.ink2, fs, 13.0, ui.FACE_REGULAR))
+                let sec_st = v.style(st_button(p.control, p.control_hover, p.ink, 8.0, fs, 12.5))
+                let danger_bg: ui.Color = if danger { p.urgent } else { p.action }
+                let conf_st = v.style(st_button(danger_bg, color_brighter(danger_bg), p.on_action, 8.0, fs, 12.5))
+                v.col("dlg-panel", ui.Box { w: .Fixed { pt: 420.0 }, h: .Hug, style: panel_st, gap: 14.0 }, |mut v| {
+                    v.describe_dialog()
+                    v.text("dlg-title", title, title_st)
+                    match dialog.kind.clone() {
+                        .SyncConfirm => {
+                            v.text("dlg-line1", "确定同步 ${dialog.count} 个 Fork？", body_st)
+                            v.text("dlg-line2", "将把它们的默认分支更新到上游最新；如果 Fork 有本地改动，可能产生合并提交或冲突。", body_st)
+                        },
+                        .DeleteToken { name, .. } => {
+                            v.text("dlg-line1", "确定删除「${name}」？此操作无法撤销。", body_st)
+                        },
+                    }
+                    v.row("dlg-actions", ui.Box { w: .Fill, h: .Hug, justify: .End, gap: 8.0 }, |mut v| {
+                        v.button_box("dlg-cancel", "取消", .Fixed { pt: 84.0 }, .Fixed { pt: 34.0 }, sec_st, Msg.DialogClose)
+                        v.button_box("dlg-confirm", confirm_label, .Fixed { pt: 100.0 }, .Fixed { pt: 34.0 }, conf_st, Msg.DialogConfirm)
+                    })
+                })
+                v.spacer("dright", .Fill, .Fixed { pt: 0.0 })
+            })
+            v.spacer("dbottom", .Fixed { pt: 0.0 }, .Fill)
+        })
+    })
+}
+
+fn draw_toast(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let toast: gfs_core.Toast = match s.session.toast {
+        .Some(t) => t.clone(),
+        .None => return,
+    }
+    let overlay_st = v.style(ui.Style { overlay: true, blocks_input: false, bg: .Some(ui.Color.clear()) })
+    let panel_st = v.style(ui.Style {
+        overlay: true
+        blocks_input: false
+        bg: .Some(if p.shape.flat { p.paper } else { p.surface1 })
+        border_w: 1.0
+        border: .Some(if p.shape.flat { p.paper } else { p.hairline_strong })
+        radius: p.shape.toast_radius
+        pad: ui.Insets.all(12.0)
+        shadow_blur: 12.0
+        shadow_dy: 5.0
+        shadow_alpha: 0.20
+    })
+    let fg: ui.Color = if p.shape.flat { p.on_paper } else { p.ink }
+    let (glyph, glyph_color): (str, ui.Color) = match toast.kind {
+        .Info => ("i", if p.shape.flat { fg } else { p.accent_ink }),
+        .Success => ("✓", if p.shape.flat { fg } else { p.ok }),
+        .Error => ("✕", if p.shape.flat { fg } else { p.urgent }),
+    }
+    let icon_st = v.style(st_text(glyph_color, fs, 13.0, ui.FACE_BOLD))
+    let msg_st = v.style(st_text(fg, fs, 12.5, ui.FACE_REGULAR))
+    v.col("toast-root", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: 0.0, right: 20.0, bottom: 42.0 }, style: overlay_st }, |mut v| {
+        v.spacer("tsp", .Fixed { pt: 0.0 }, .Fill)
+        v.row("trow", ui.Box { w: .Fill, h: .Hug, justify: .End }, |mut v| {
+            v.col("toast", ui.Box { w: .Fixed { pt: 360.0 }, h: .Hug, style: panel_st }, |mut v| {
+                v.row("tinner", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: .Start }, |mut v| {
+                    v.text("ticon", glyph, icon_st)
+                    v.text_box("tmsg", toast.text, .Fixed { pt: 312.0 }, .Hug, msg_st)
+                })
+            })
+        })
+    })
+}

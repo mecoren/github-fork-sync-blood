@@ -1,0 +1,17 @@
+namespace ui;
+
+/// Windows 自绘无边框标题栏与右键宿主接口（本工作区 `pkg/ui/win/shell_win.c` 的最小补丁）。
+/// 所有句柄均为 `ui.WindowHost` 的 `host_handle()`，非 Win32 HWND。
+pub extern service ChromeHost {
+    fn set_custom(host: u64, enabled: u64) -> u64 = "blood_ui_chrome_set_custom";
+    fn set_layout(host: u64, title_h_pt: f32, btn_w_pt: f32, min_left_pt: f32, max_left_pt: f32, close_left_pt: f32) -> u64 = "blood_ui_chrome_set_layout";
+    fn set_hits(host: u64, rects: [f32]) -> u64 = "blood_ui_chrome_set_hits";
+    fn is_maximized(host: u64) -> u64 = "blood_ui_chrome_is_maximized";
+    fn minimize(host: u64) -> u64 = "blood_ui_chrome_minimize";
+    fn toggle_maximize(host: u64) -> u64 = "blood_ui_chrome_toggle_maximize";
+    fn show_maximized(host: u64) -> u64 = "blood_ui_chrome_show_maximized";
+    fn request_close(host: u64) -> u64 = "blood_ui_chrome_request_close";
+    fn window_rect(host: u64, mut out: [f32]) -> u64 = "blood_ui_chrome_window_rect";
+    fn set_window_rect(host: u64, x: f32, y: f32, w: f32, h: f32) -> u64 = "blood_ui_chrome_set_window_rect";
+    fn hwnd(host: u64) -> u64 = "blood_ui_chrome_hwnd";
+}

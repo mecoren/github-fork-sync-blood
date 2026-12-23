@@ -1,0 +1,219 @@
+namespace gfs_core;
+
+@derive(Copy, Eq, Show)
+pub enum GfsHttpMethod {
+    Get,
+    Post,
+}
+
+@derive(Eq)
+pub struct GfsHttpReq {
+    pub method: GfsHttpMethod = .Get,
+    /// 以 `/` 开头的 API 路径（含 query）。Live 实现固定拼到 `https://api.github.com`，Token 不会发往其他主机。
+    pub path: str = "",
+    pub token: str = "",
+    /// 非空时携带 `If-None-Match`。
+    pub etag: str = "",
+    pub body: str = "",
+    /// `0` 使用默认超时（10s 连接 / 30s 总时长）。
+    pub timeout_ms: u64 = 0u64,
+}
+
+pub fn GfsHttpReq.get(path: str, token: str) -> GfsHttpReq {
+    GfsHttpReq { method: .Get, path: path.clone(), token: token.clone() }
+}
+
+pub fn GfsHttpReq.post(path: str, token: str, body: str) -> GfsHttpReq {
+    GfsHttpReq { method: .Post, path: path.clone(), token: token.clone(), body: body.clone() }
+}
+
+pub fn GfsHttpReq.with_etag(move r: GfsHttpReq, etag: str) -> GfsHttpReq {
+    GfsHttpReq {
+        method: r.method,
+        path: r.path.clone(),
+        token: r.token.clone(),
+        etag: etag.clone(),
+        body: r.body.clone(),
+        timeout_ms: r.timeout_ms,
+    }
+}
+
+pub fn GfsHttpReq.method_str(r: GfsHttpReq) -> str {
+    match r.method {
+        .Get => "GET",
+        .Post => "POST",
+    }
+}
+
+@derive(Eq)
+pub struct GfsHttpResp {
+    pub status: u16 = 200u16,
+    pub headers: Vec<(str, str)> = [],
+    pub body: Vec<u8> = [],
+}
+
+pub fn GfsHttpResp.text(r: GfsHttpResp) -> str {
+    std.text.from_utf8_lossy(r.body.view_of())
+}
+
+pub fn GfsHttpResp.header(r: GfsHttpResp, name: str) -> str {
+    for h in r.headers {
+        if h.0 == name || h.0.lower() == name.lower() {
+            return h.1.clone()
+        }
+    }
+    ""
+}
+
+pub fn GfsHttpResp.etag(r: GfsHttpResp) -> str {
+    r.header("etag")
+}
+
+pub fn GfsHttpResp.is_ok(r: GfsHttpResp) -> bool {
+    r.status >= 200u16 && r.status < 300u16
+}
+
+@derive(Copy, Eq, Show)
+pub enum GfsHttpErrKind {
+    Timeout,
+    Network,
+    Tls,
+    Cancelled,
+    Other,
+}
+
+@derive(Eq)
+pub struct GfsHttpError {
+    pub kind: GfsHttpErrKind = .Other,
+    pub detail: str = "",
+}
+
+pub shareable service GfsHttp {
+    fn send(req: GfsHttpReq) -> GfsHttpResp fails { GfsHttpError };
+    fn send_many(reqs: [GfsHttpReq], max_in_flight: u64) -> Vec<Result<GfsHttpResp, GfsHttpError>>;
+}
+
+// ---------------------------------------------------------------------------
+// 离线脚本化 Stub
+// ---------------------------------------------------------------------------
+
+@derive(Eq)
+pub enum GfsStubOutcome {
+    Ok { status: u16, body: str, etag: str },
+    Err { kind: GfsHttpErrKind, detail: str },
+}
+
+@derive(Eq)
+pub struct GfsStubRoute {
+    pub method: str = "GET",
+    pub path: str = "",
+    pub outcome: GfsStubOutcome = .Ok { status: 200u16, body: "", etag: "" },
+}
+
+pub struct GfsHttpStubConfig {}
+
+pub shareable service GfsHttpStubCtrl {
+    fn add_route(route: GfsStubRoute);
+    fn clear_routes();
+    fn requests() -> Vec<GfsHttpReq>;
+    fn request_count() -> u64;
+    fn clear_requests();
+}
+
+struct GfsHttpStubState {
+    routes: Vec<GfsStubRoute> = [],
+    recorded: Vec<GfsHttpReq> = [],
+}
+
+priv fn gfs_stub_matches(route: GfsStubRoute, req: GfsHttpReq) -> bool {
+    route.method == req.method_str() && route.path == req.path
+}
+
+priv fn gfs_stub_send_one(
+    store: std.sync.Shared<std.sync.Mutex<GfsHttpStubState>>,
+    req: GfsHttpReq,
+) -> Result<GfsHttpResp, GfsHttpError> {
+    let outcome: Option<GfsStubOutcome> = std.sync.Shared.with_mutex<GfsHttpStubState, Option<GfsStubOutcome>>(store, |mut st: GfsHttpStubState| -> Option<GfsStubOutcome> {
+        st.recorded.push(req.clone())
+        for r in st.routes {
+            if gfs_stub_matches(r, req) {
+                return .Some(r.outcome.clone())
+            }
+        }
+        .None
+    })
+    let .Some(o) = outcome else {
+        return .Err(GfsHttpError { kind: .Other, detail: "stub 未匹配的请求: ${GfsHttpReq.method_str(req)} ${req.path}" })
+    }
+    match o {
+        .Ok { status, body, etag } => {
+            let headers: Vec<(str, str)> = []
+            if !etag.is_empty() { headers.push(("ETag", etag.clone())) }
+            .Ok(GfsHttpResp { status, headers, body: std.bytes.of_str(body) })
+        },
+        .Err { kind, detail } => .Err(GfsHttpError { kind, detail: detail.clone() }),
+    }
+}
+
+pub layer GfsHttp.Stub(move config: GfsHttpStubConfig): GfsHttp, GfsHttpStubCtrl {
+    let store: std.sync.Shared<std.sync.Mutex<GfsHttpStubState>> = std.sync.Shared.new_mutex<GfsHttpStubState>(GfsHttpStubState {})
+
+    fn send(req: GfsHttpReq) -> GfsHttpResp fails { GfsHttpError } {
+        gfs_stub_send_one(store, req)?
+    }
+
+    fn send_many(reqs: [GfsHttpReq], max_in_flight: u64) -> Vec<Result<GfsHttpResp, GfsHttpError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<GfsHttpResp, GfsHttpError>> = []
+        for r in reqs {
+            out.push(gfs_stub_send_one(store, r))
+        }
+        out
+    }
+
+    fn add_route(route: GfsStubRoute) {
+        std.sync.Shared.with_mutex<GfsHttpStubState, ()>(store, |mut st: GfsHttpStubState| {
+            st.routes.push(route.clone())
+        })
+    }
+
+    fn clear_routes() {
+        std.sync.Shared.with_mutex<GfsHttpStubState, ()>(store, |mut st: GfsHttpStubState| {
+            st.routes.clear()
+        })
+    }
+
+    fn requests() -> Vec<GfsHttpReq> {
+        std.sync.Shared.with_mutex<GfsHttpStubState, Vec<GfsHttpReq>>(store, |mut st: GfsHttpStubState| -> Vec<GfsHttpReq> {
+            st.recorded.clone()
+        })
+    }
+
+    fn request_count() -> u64 {
+        std.sync.Shared.with_mutex<GfsHttpStubState, u64>(store, |mut st: GfsHttpStubState| -> u64 {
+            st.recorded.len()
+        })
+    }
+
+    fn clear_requests() {
+        std.sync.Shared.with_mutex<GfsHttpStubState, ()>(store, |mut st: GfsHttpStubState| {
+            st.recorded.clear()
+        })
+    }
+}
+
+pub fn GfsHttpStubCtrl.on_ok(method: str, path: str, status: u16, body: str, etag: str) needs { GfsHttpStubCtrl } {
+    GfsHttpStubCtrl.add_route(GfsStubRoute {
+        method: method.clone(),
+        path: path.clone(),
+        outcome: GfsStubOutcome.Ok { status, body: body.clone(), etag: etag.clone() },
+    })
+}
+
+pub fn GfsHttpStubCtrl.on_fail(method: str, path: str, kind: GfsHttpErrKind, detail: str) needs { GfsHttpStubCtrl } {
+    GfsHttpStubCtrl.add_route(GfsStubRoute {
+        method: method.clone(),
+        path: path.clone(),
+        outcome: GfsStubOutcome.Err { kind, detail: detail.clone() },
+    })
+}

@@ -1,0 +1,660 @@
+namespace gfs_core;
+
+priv fn stx_has_load(effects: [Effect]) -> bool {
+    for e in effects {
+        match e {
+            .StartLoad { .. } => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn stx_load_token(effects: [Effect]) -> str {
+    for e in effects {
+        match e {
+            .StartLoad { token, .. } => return token.clone(),
+            _ => (),
+        }
+    }
+    ""
+}
+
+priv fn stx_has_check(effects: [Effect], n: u64) -> bool {
+    for e in effects {
+        match e {
+            .StartCheck { rows, .. } => return rows.len() == n,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn stx_has_sync(effects: [Effect], n: u64) -> bool {
+    for e in effects {
+        match e {
+            .StartSync { rows, .. } => return rows.len() == n,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn stx_has_copy(effects: [Effect], want: str) -> bool {
+    for e in effects {
+        match e {
+            .CopyText(t) => {
+                if t == want { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn stx_with_token(mut s: Session, name: str, value: str) {
+    let id = vault_add(mut s.vault, 1000i64, name, value)
+    let _ = id
+}
+
+test "cli parses documented flags and ignores unknown values" {
+    let cli = Cli.from_args(["--theme", "dark", "--page", "tokens", "--fixture"])
+    assert cli.theme == .Some(.Dark)
+    assert cli.page == .Some(.Tokens)
+    assert cli.fixture
+    assert !cli.opaque_window
+    let c2 = Cli.from_args(["--theme", "system", "--page", "settings", "--opaque-window"])
+    assert c2.theme == .None
+    assert c2.page == .Some(.Settings)
+    assert c2.opaque_window
+    let c3 = Cli.from_args(["--page", "repos", "--theme", "light"])
+    assert c3.page == .Some(.Repos)
+    assert c3.theme == .Some(.Light)
+    assert !c3.fixture
+    let c4 = Cli.from_args([])
+    assert c4.page == .None && c4.theme == .None && !c4.fixture && !c4.opaque_window
+}
+
+test "fixture install populates 500 rows 416 forks selection detail and demo token" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Session.for_tests()
+        let _ = s.install_fixture()
+        assert s.repos.len() == 500u64
+        let forks: u64 = 0u64
+        for r in s.repos {
+            if r.fork { forks += 1u64 }
+        }
+        assert forks == 416u64
+        assert s.sync_selected.len() == 3u64
+        assert s.detail_id.is_some()
+        assert s.active_token_name() == .Some("演示 Token")
+        assert s.vault.tokens[0].value == "ghp_demo1234567890abcdef"
+        assert s.table_data.len() == 416u64
+        assert s.toast.is_some()
+        match s.toast {
+            .Some(t) => assert t.text == "已加载 500 条模拟仓库（fixture 模式）",
+            .None => assert false,
+        }
+        let m = s.metrics()
+        assert m.repos == 500u64 && m.forks == 416u64 && m.selected == 3u64
+        assert s.counts.behind > 0u64
+    }
+}
+
+test "filtering sorting search and counts rebuild the view" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Session.for_tests()
+        let _ = s.install_fixture()
+        let forks_only = s.view.len()
+        assert forks_only == 416u64
+        let _ = s.set_only_forks(false)
+        assert s.view.len() == 500u64
+        let _ = s.set_only_forks(true)
+        assert s.view.len() == forks_only
+
+        let _ = s.set_filter(.Behind)
+        assert s.view.len() == s.counts.behind
+        assert s.view.len() > 0u64
+        assert s.counts.behind >= s.view.len()
+        for vi in s.view {
+            let row = s.repos[vi]
+            assert row.fork
+            match s.statuses.lookup(row.id) {
+                .Some(st) => assert st.kind is .Behind,
+                .None => assert false,
+            }
+        }
+        let _ = s.set_filter(.All)
+        assert s.view.len() == forks_only
+
+        let _ = s.set_query("  SAMPLE-REPO-001 ")
+        assert s.view.len() > 0u64
+        for vi in s.view {
+            assert s.repos[vi].full_name.lower().contains("sample-repo-001")
+        }
+        let _ = s.clear_search()
+        assert s.query == ""
+        assert s.view.len() == forks_only
+
+        let _ = s.set_sort(.Name, false)
+        let first = s.repos[s.view[0]]
+        let second = s.repos[s.view[1]]
+        assert str_cmp(first.full_name.lower(), second.full_name.lower()) <= 0
+        let _ = s.set_sort(.Updated, true)
+        assert s.view.len() == forks_only
+    }
+}
+
+test "stale events are ignored and status events refresh cells" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        let s = Session.for_tests()
+        let _ = s.install_fixture()
+        let stale = s.session + 9u64
+        let effects = s.apply_events([AppEvent.CheckFinished { session: stale, total: 9u64 }])
+        assert effects.len() == 0u64
+        assert s.checking == false
+        let effects2 = s.apply_events([AppEvent.LoadFailed { session: stale, error: api_error_network("x") }])
+        assert effects2.len() == 0u64
+
+        let row_ix = s.view[0]
+        let id = s.repos[row_ix].id
+        let effects3 = s.apply_events([AppEvent.Status { session: s.session, id, status: status_behind(3u64, 0u64) }])
+        assert effects3.len() == 0u64
+        assert s.table_data.cells[0].status_text == "落后 3 个提交"
+        assert s.table_data.cells[0].status_kind is .Behind
+        let _ = s.apply_events([
+            AppEvent.Progress { session: s.session, phase: .Check, done: 1u64, total: 2u64 },
+        ])
+        assert s.progress == .Some((.Check, 1u64, 2u64))
+        assert s.statusbar().progress_text == .Some("检查 1/2")
+        assert s.statusbar().progress_share == 0.5
+    }
+}
+
+test "load repos effects reset state and emit StartLoad" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Session.for_tests()
+        let effects = s.load_repos()
+        assert effects.len() == 1u64
+        assert s.page is .Tokens
+        match s.toast {
+            .Some(t) => assert t.text == "请先添加并选择一个 Token",
+            .None => assert false,
+        }
+
+        stx_with_token(mut s, "work", "ghp_token123456")
+        s.settings.value.concurrency = 4u64
+        let effects2 = s.load_repos()
+        assert stx_has_load(effects2.view_of())
+        assert stx_load_token(effects2.view_of()) == "ghp_token123456"
+        assert s.session == 1u64
+        assert s.loading
+        assert !s.checking && !s.syncing
+        assert s.repos.len() == 0u64 && s.view.len() == 0u64
+        assert s.progress.is_none()
+        match effects2[0] {
+            .StartLoad { concurrency, .. } => assert concurrency == 4u64,
+            _ => assert false,
+        }
+    }
+}
+
+test "check status fixture and live effects" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        // fixture 模式：同步填充状态并 Toast。
+        let s = Session.for_tests()
+        s.fixture = true
+        stx_with_token(mut s, "work", "ghp_token123456")
+        let targets = s.visible_forks()
+        let effects = s.check_status()
+        assert targets.len() == 0u64
+        assert effects.len() == 1u64
+        match s.toast {
+            .Some(t) => assert t.text == "当前列表没有可检查的 Fork",
+            .None => assert false,
+        }
+        let _ = s.install_fixture()
+        let effects2 = s.check_status()
+        assert effects2.len() == 1u64
+        assert !s.checking
+        assert s.toast.is_some()
+        match s.toast {
+            .Some(t) => assert t.text == "检查完成：416 个 Fork（fixture 模拟）",
+            .None => assert false,
+        }
+        assert s.statuses.len() > 0u64
+
+        // 真实模式：进入 checking 并发出 StartCheck；重复调用被忽略。
+        let s2 = Session.for_tests()
+        s2.repos = fixture_rows(4u64, 1_700_000_000i64)
+        let _ = s2.rebuild_view()
+        stx_with_token(mut s2, "work", "ghp_token123456")
+        s2.settings.value.concurrency = 2u64
+        let targets2 = s2.visible_forks()
+        assert targets2.len() == 3u64
+        let e2 = s2.check_status()
+        assert stx_has_check(e2.view_of(), 3u64)
+        assert s2.checking
+        assert s2.session == 1u64
+        assert s2.progress == .Some((.Check, 0u64, 3u64))
+        let again = s2.check_status()
+        assert again.len() == 0u64
+        match s2.status_of(targets2[0].id) {
+            .Some(st) => assert st.kind is .Checking,
+            .None => assert false,
+        }
+    }
+}
+
+test "sync flow fixture outcomes and live confirm" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        let s = Session.for_tests()
+        s.fixture = true
+        let _ = s.install_fixture()
+        let req = s.request_sync()
+        assert req.len() == 0u64
+        match s.dialog {
+            .Some(d) => {
+                assert d.kind is .SyncConfirm
+                assert d.count == 3u64
+                assert d.title() == "同步选中的 Fork"
+                assert d.body().contains("确定同步 3 个 Fork？")
+                assert d.confirm_label() == "开始同步"
+                assert !d.danger()
+            },
+            .None => assert false,
+        }
+        let effects = s.confirm_sync()
+        assert effects.len() == 1u64
+        assert s.dialog.is_none()
+        assert s.last_sync_conflict == 1u64
+        assert s.last_sync_failed == 1u64
+        assert s.last_sync_latest == 1u64
+        assert s.last_sync_updated == 0u64
+        assert !s.syncing
+        match s.toast {
+            .Some(t) => assert t.text == "同步完成：0 个已更新，1 个本来最新，1 个冲突，1 个失败（fixture 模拟）",
+            .None => assert false,
+        }
+
+        // 真实模式：确认后 StartSync 与进度；事件汇总计数。
+        let s2 = Session.for_tests()
+        s2.repos = fixture_rows(4u64, 1_700_000_000i64)
+        let _ = s2.rebuild_view()
+        stx_with_token(mut s2, "work", "ghp_token123456")
+        let _ = s2.set_sync_selected(s2.repos[1].id, true)
+        let _ = s2.set_sync_selected(s2.repos[2].id, true)
+        let _ = s2.request_sync()
+        let eff = s2.confirm_sync()
+        assert stx_has_sync(eff.view_of(), 2u64)
+        assert s2.syncing
+        assert s2.progress == .Some((.Sync, 0u64, 2u64))
+        assert s2.dialog.is_none()
+        let ids = s2.sync_targets()
+        let sess = s2.session
+        let _ = s2.apply_events([
+            AppEvent.SyncResult { session: sess, id: ids[0].id, outcome: .Updated { text: "已同步（合并提交）" } },
+            AppEvent.Progress { session: sess, phase: .Sync, done: 1u64, total: 2u64 },
+            AppEvent.SyncResult { session: sess, id: ids[1].id, outcome: .Conflict },
+            AppEvent.Progress { session: sess, phase: .Sync, done: 2u64, total: 2u64 },
+            AppEvent.SyncFinished { session: sess },
+        ])
+        assert !s2.syncing
+        assert s2.last_sync_updated == 1u64
+        assert s2.last_sync_conflict == 1u64
+        match s2.status_of(ids[0].id) {
+            .Some(st) => assert st.kind is .Synced && st.text == "已同步（合并提交）",
+            .None => assert false,
+        }
+        match s2.status_of(ids[1].id) {
+            .Some(st) => assert st.kind is .Problem && st.text == "冲突，需手动处理",
+            .None => assert false,
+        }
+        match s2.toast {
+            .Some(t) => assert t.text == "同步完成：1 个已更新，0 个本来最新，1 个冲突，0 个失败",
+            .None => assert false,
+        }
+    }
+}
+
+test "sync single selects row and opens confirm dialog" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Session.for_tests()
+        s.repos = fixture_rows(4u64, 1_700_000_000i64)
+        let _ = s.rebuild_view()
+        let id = s.repos[1].id
+        let eff = s.sync_single(id)
+        assert eff.len() == 0u64
+        assert s.is_sync_selected(id)
+        match s.dialog {
+            .Some(d) => assert d.count == 1u64,
+            .None => assert false,
+        }
+        // 没有选中项时提示。
+        let s2 = Session.for_tests()
+        let e2 = s2.request_sync()
+        assert e2.len() == 1u64
+        match s2.toast {
+            .Some(t) => assert t.text == "请先勾选要同步的 Fork",
+            .None => assert false,
+        }
+    }
+}
+
+test "token save edit activate reveal delete lifecycle" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, TestCipher } {
+        let s = Session.for_tests()
+        let bad = s.save_token(" ", "x")
+        assert bad.len() == 1u64
+        match s.toast {
+            .Some(t) => assert t.text == "Token 名称和值都不能为空",
+            .None => assert false,
+        }
+        assert s.vault.tokens.len() == 0u64
+
+        let saved = s.save_token(" work ", " ghp_abcdef123456 ")
+        assert saved.len() == 1u64
+        assert s.vault.tokens.len() == 1u64
+        assert s.vault.tokens[0].name == "work"
+        assert s.vault.tokens[0].value == "ghp_abcdef123456"
+        assert s.vault.active_id == .Some(s.vault.tokens[0].id.clone())
+        assert (std.sys.Fs.exists(s.vault_store.path) ?? false)
+        match s.toast {
+            .Some(t) => assert t.text == "Token 已保存",
+            .None => assert false,
+        }
+        match s.form_script {
+            .Some(TokenFormScript.Clear) => (),
+            _ => assert false,
+        }
+        let id1 = s.vault.tokens[0].id.clone()
+        let _ = s.take_form_script()
+
+        // 编辑当前 Token：保存后触发重新加载（编辑激活项）。
+        let _ = s.begin_edit_token(id1)
+        assert s.editing_token == .Some(id1.clone())
+        match s.form_script {
+            .Some(TokenFormScript.Fill { name, value }) => {
+                assert name == "work"
+                assert value == "ghp_abcdef123456"
+            },
+            _ => assert false,
+        }
+        let _ = s.take_form_script()
+        let edited = s.save_token("work2", "ghp_newtoken123456")
+        assert stx_has_load(edited.view_of())
+        assert s.vault.tokens.len() == 1u64
+        assert s.vault.tokens[0].name == "work2"
+        assert s.vault.tokens[0].value == "ghp_newtoken123456"
+        assert s.editing_token.is_none()
+        assert s.session == 1u64
+
+        // 新增第二个 Token（自动成为当前）并切换回第一个。
+        let _ = s.save_token("home", "ghp_second987654321")
+        assert s.vault.tokens.len() == 2u64
+        let id2 = s.vault.tokens[1].id.clone()
+        assert s.vault.active_id == .Some(id2.clone())
+        let _ = s.take_form_script()
+        let switched = s.activate_token(id1)
+        assert stx_has_load(switched.view_of())
+        assert s.vault.active_id == .Some(id1.clone())
+        // 再次点击当前 Token 只收起菜单。
+        let same = s.activate_token(id1)
+        assert same.len() == 0u64
+
+        let _ = s.toggle_revealed_token(id1)
+        assert s.revealed_token == .Some(id1.clone())
+        let _ = s.toggle_revealed_token(id1)
+        assert s.revealed_token.is_none()
+
+        let _ = s.cancel_edit_token()
+        assert s.editing_token.is_none()
+
+        // 删除当前 Token：清空仓库行并切到下一个可用 Token 触发加载。
+        s.repos = fixture_rows(4u64, 1_700_000_000i64)
+        let _ = s.rebuild_view()
+        let _ = s.open_delete_token(id1)
+        match s.dialog {
+            .Some(d) => {
+                assert d.title() == "删除 Token"
+                assert d.body().contains("work2")
+                assert d.confirm_label() == "删除"
+                assert d.danger()
+            },
+            .None => assert false,
+        }
+        let dels = s.confirm_dialog()
+        assert stx_has_load(dels.view_of())
+        assert s.vault.tokens.len() == 1u64
+        assert s.vault.active_id == .Some(id2.clone())
+        assert s.repos.len() == 0u64
+        match s.toast {
+            .Some(t) => assert t.text == "Token 已删除",
+            .None => assert false,
+        }
+
+        // 删除最后一个 Token 后切到令牌页。
+        let _ = s.open_delete_token(id2)
+        let dels2 = s.confirm_dialog()
+        assert dels2.len() == 1u64
+        assert s.vault.tokens.len() == 0u64
+        assert s.page is .Tokens
+    }
+}
+
+test "settings mutations clamp persist and mark dirty" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Session.for_tests()
+        let _ = s.take_dirty()
+        let _ = s.set_theme(.Dark)
+        let _ = s.set_skin(.Mono)
+        let _ = s.set_font_scale(9.0)
+        let _ = s.set_concurrency(99u64)
+        let _ = s.set_open_browser(.Some("C:\\browser.exe"))
+        let dirty = s.take_dirty()
+        let has_settings: bool = false
+        let has_layout: bool = false
+        for d in dirty {
+            if d is .Settings { has_settings = true }
+            if d is .TableLayout { has_layout = true }
+        }
+        assert has_settings && has_layout
+        assert s.settings.value.theme is .Dark
+        assert s.settings.value.skin is .Mono
+        assert s.settings.value.font_scale == 1.5
+        assert s.settings.value.concurrency == 8u64
+        assert s.settings.value.open_browser == .Some("C:\\browser.exe")
+
+        let _ = s.set_page(.Settings)
+        assert s.page is .Settings
+        assert s.settings.value.start_page is .Settings
+        let _ = s.toggle_nav()
+        assert !s.nav_expanded
+        assert s.settings.value.nav_expanded == false
+        let _ = s.toggle_details()
+        assert !s.settings.value.details_shown
+        let _ = s.toggle_details()
+
+        let _ = s.set_window_bounds(SavedWindow { x: 1.0, y: 2.0, width: 1000.0, height: 700.0, maximized: true })
+        match s.settings.value.window {
+            .Some(w) => assert w.maximized && w.width == 1000.0,
+            .None => assert false,
+        }
+        s.save_settings()
+        let text = std.sys.Fs.read_text(s.settings.path) ?? ""
+        assert text.contains("\"theme\": \"dark\"")
+        assert text.contains("\"skin\": \"mono\"")
+        assert text.contains("\"font_scale\": 1.5")
+        assert text.contains("\"start_page\": \"settings\"")
+        assert text.contains("\"maximized\": true")
+        assert text.contains("C:\\\\browser.exe")
+    }
+}
+
+test "layout details drag columns and geometry effects" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Session.for_tests()
+        let _ = s.set_viewport_width(1180.0)
+        assert s.table_width == 1180.0 - 184.0 - 24.0 - 348.0
+        assert s.table_name_width() == 280.0
+        assert s.compact_actions()
+        assert s.segment_style() is .Icons
+        let _ = s.toggle_details()
+        assert s.table_width == 1180.0 - 184.0 - 24.0
+        assert s.segment_style() is .Full
+        let _ = s.toggle_details()
+
+        let _ = s.begin_details_drag(600.0)
+        let _ = s.drag_details(500.0)
+        assert s.settings.value.details_width == 448.0
+        let _ = s.end_details_drag()
+        assert s.settings.value.details_width == 448.0
+        let _ = s.reset_details_width()
+        assert s.settings.value.details_width == 348.0
+        let _ = s.begin_details_drag(0.0)
+        let _ = s.drag_details(9999.0)
+        assert s.settings.value.details_width == 300.0
+        let _ = s.end_details_drag()
+
+        let _ = s.toggle_repo_column("name")
+        assert !layout_is_hidden(s.settings.value.repo_table, "name")
+        let _ = s.toggle_repo_column("description")
+        assert layout_is_hidden(s.settings.value.repo_table, "description")
+        let _ = s.toggle_repo_column("description")
+        assert !layout_is_hidden(s.settings.value.repo_table, "description")
+
+        let _ = s.set_repo_auto_width(false)
+        assert !s.settings.value.repo_table.auto_width
+        let _ = s.toggle_repo_full_width()
+        assert s.settings.value.repo_table.full_width
+        let _ = s.reset_repo_columns()
+        assert s.settings.value.repo_table.auto_width
+        assert !s.settings.value.repo_table.full_width
+
+        let widths: Vec<(str, f32)> = [("status", 500.0), ("updated", 20.0), ("select", 50.0), ("name", 300.0)]
+        let _ = s.apply_column_widths(widths.view_of())
+        assert layout_width(s.settings.value.repo_table, "status") == .Some(320.0)
+        assert layout_width(s.settings.value.repo_table, "updated") == .Some(86.0)
+        assert layout_width(s.settings.value.repo_table, "name") == .Some(300.0)
+
+        let order: Vec<str> = ["homepage", "status", "updated", "description"]
+        let _ = s.set_column_order(order.view_of())
+        assert s.settings.value.repo_table.order[1] == "homepage"
+        assert s.settings.value.repo_table.order[0] == "name"
+
+        let _ = s.set_font_scale(1.25)
+        let _ = s.set_viewport_width(980.0)
+        assert s.table_width > 0.0
+    }
+}
+
+test "detail selection navigation copy and toggle sync" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let s = Session.for_tests()
+        let _ = s.install_fixture()
+        let first_id = match s.detail_id { .Some(id) => id, .None => {
+            assert false
+            0u64
+        } }
+        // 再次点击同一行：取消选择并收起详情。
+        let _ = s.select_detail(first_id)
+        assert s.detail_id.is_none()
+        assert !s.settings.value.details_shown
+        // 收起时点击任意行重新展开。
+        let _ = s.select_detail(first_id)
+        assert s.detail_id == .Some(first_id)
+        assert s.settings.value.details_shown
+        // show_detail 对同一行幂等。
+        let _ = s.show_detail(first_id)
+        assert s.detail_id == .Some(first_id)
+
+        let _ = s.move_detail(1i64)
+        assert s.detail_id.is_some()
+        assert s.detail_id != .Some(first_id)
+        assert s.scroll_to_row == .Some(1u64)
+        let _ = s.select_detail_edge(true)
+        assert s.scroll_to_row == .Some(415u64)
+        let _ = s.select_detail_edge(false)
+        assert s.scroll_to_row == .Some(0u64)
+        assert s.selected_view_index() == .Some(0u64)
+
+        let row = s.detail_repo()
+        assert row.is_some()
+        let full_name = match row { .Some(r) => r.full_name.clone(), .None => "" }
+        let c1 = s.copy_detail(false)
+        assert stx_has_copy(c1.view_of(), full_name)
+        match s.toast { .Some(t) => assert t.text == "已复制仓库名称", .None => assert false }
+        let c2 = s.copy_detail(true)
+        let mut_found: bool = false
+        for e in c2 {
+            match e {
+                .CopyText(t) => {
+                    assert t.contains("完整名称：")
+                    assert t.contains("地址：https://github.com/")
+                    mut_found = true
+                },
+                _ => (),
+            }
+        }
+        assert mut_found
+        match s.toast { .Some(t) => assert t.text == "已复制仓库详情", .None => assert false }
+
+        // 切换详情行的同步勾选。
+        let id = match s.detail_id { .Some(i) => i, .None => 0u64 }
+        let before = s.is_sync_selected(id)
+        let _ = s.toggle_detail_sync()
+        assert s.is_sync_selected(id) == !before
+        let _ = s.toggle_detail_sync()
+        assert s.is_sync_selected(id) == before
+
+        // 全选当前可见 Fork / 取消。
+        let _ = s.select_all_visible(true)
+        assert s.all_visible_selected()
+        let _ = s.select_all_visible(false)
+        assert !s.all_visible_selected()
+        assert s.sync_selected.len() == 0u64
+    }
+}
+
+test "apply events loaded load failed check finished and sync finished" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test } {
+        std.sys.Env.Test.set("GFS_LOG_DIR", "/tmp/gfs-logs")
+        let s = Session.for_tests()
+        stx_with_token(mut s, "work", "ghp_secret_token_value")
+        let _ = s.load_repos()
+        let sess = s.session
+        let repos = fixture_rows(10u64, 1_700_000_000i64)
+        let _ = s.apply_events([AppEvent.Loaded { session: sess, repos }])
+        assert !s.loading
+        assert s.repos.len() == 10u64
+        assert s.view.len() == 8u64
+        match s.toast {
+            .Some(t) => assert t.text == "已加载 10 个仓库，其中 8 个是 Fork",
+            .None => assert false,
+        }
+
+        let _ = s.apply_events([AppEvent.Progress { session: sess, phase: .Check, done: 2u64, total: 5u64 }])
+        assert s.progress == .Some((.Check, 2u64, 5u64))
+        let _ = s.apply_events([AppEvent.CheckFinished { session: sess, total: 5u64 }])
+        assert !s.checking
+        assert s.progress.is_none()
+        match s.toast {
+            .Some(t) => assert t.text.contains("检查完成：5 个 Fork 中"),
+            .None => assert false,
+        }
+
+        // LoadFailed：Toast + 日志写入且脱敏。
+        let _ = s.load_repos()
+        let sess2 = s.session
+        let _ = s.apply_events([AppEvent.LoadFailed { session: sess2, error: ApiError { status: .Some(401u16), message: "Token 无效或已过期", detail: "bad ghp_secret_token_value" } }])
+        assert !s.loading
+        match s.toast {
+            .Some(t) => assert t.text == "加载失败：Token 无效或已过期",
+            .None => assert false,
+        }
+        let log_text = std.sys.Fs.read_text("/tmp/gfs-logs/app.log") ?? ""
+        assert log_text.contains("load repositories failed")
+        assert !log_text.contains("ghp_secret_token_value")
+        assert log_text.contains("***")
+    }
+}

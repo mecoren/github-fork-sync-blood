@@ -1,0 +1,334 @@
+namespace gfs_core;
+
+/// 测试用 Cipher：0xA7 魔数 + 逐字节 XOR 0x5A（可逆且能检测损坏）。
+layer TestCipher: Cipher {
+    fn protect(data: [u8]) -> Vec<u8> {
+        let out: Vec<u8> = []
+        out.push(0xA7u8)
+        for i in 0..data.len {
+            out.push(data[i] ^ 0x5Au8)
+        }
+        out
+    }
+
+    fn unprotect(data: [u8]) -> Vec<u8> fails { CipherError } {
+        if data.len < 1u64 || data[0] != 0xA7u8 {
+            fail CipherError { code: 7u64 }
+        }
+        let out: Vec<u8> = []
+        for i in 1u64..data.len {
+            out.push(data[i] ^ 0x5Au8)
+        }
+        out
+    }
+}
+
+test "settings defaults roundtrip pretty json" {
+    let s0 = settings_default()
+    let text = settings_to_pretty_json(s0)
+    assert text.contains("\"theme\": \"system\"")
+    assert text.contains("\"skin\": \"default\"")
+    assert text.contains("\"font_scale\": 1.0")
+    assert text.contains("\"concurrency\": 4")
+    assert text.contains("\"window\": null")
+    assert text.contains("\"start_page\": \"repos\"")
+    assert text.contains("\"full_width\": false")
+    assert text.contains("\"open_browser\": null")
+
+    let parsed = settings_parse(text)
+    match parsed {
+        .Ok(s) => {
+            assert s.theme is .System
+            assert s.skin is .Default
+            assert s.font_scale == 1.0
+            assert s.concurrency == 4u64
+            assert s.nav_expanded
+            assert s.details_shown
+            assert s.details_width == 348.0
+            assert s.window.is_none()
+            assert s.start_page is .Repos
+            assert s.repo_table.order.len() == 5u64
+            assert s.repo_table.auto_width
+            assert !s.repo_table.full_width
+            assert s.open_browser.is_none()
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "settings roundtrip preserves custom values and window bounds" {
+    let s = Settings {
+        theme: .Dark,
+        skin: .Mono,
+        font_scale: 1.25,
+        concurrency: 8u64,
+        nav_expanded: false,
+        details_shown: false,
+        details_width: 420.0,
+        window: .Some(SavedWindow { x: 12.0, y: 24.0, width: 1180.0, height: 760.0, maximized: true }),
+        start_page: .Settings,
+        repo_table: TableLayout {
+            order: ["name", "homepage", "status", "updated", "description"],
+            widths: [("status", 200.0), ("name", 320.0)],
+            hidden: ["description"],
+            auto_width: false,
+            full_width: true,
+        },
+        open_browser: .Some("C:\\Program Files\\Chrome\\chrome.exe"),
+    }
+    let text = settings_to_pretty_json(s)
+    assert text.contains("\"theme\": \"dark\"")
+    assert text.contains("\"skin\": \"mono\"")
+    let parsed = settings_parse(text)
+    match parsed {
+        .Ok(p) => {
+            assert p.theme is .Dark
+            assert p.skin is .Mono
+            assert p.font_scale == 1.25
+            assert p.concurrency == 8u64
+            assert !p.nav_expanded && !p.details_shown
+            assert p.details_width == 420.0
+            match p.window {
+                .Some(w) => {
+                    assert w.x == 12.0 && w.y == 24.0
+                    assert w.width == 1180.0 && w.height == 760.0
+                    assert w.maximized
+                },
+                .None => assert false,
+            }
+            assert p.start_page is .Settings
+            assert p.repo_table.order[1] == "homepage"
+            assert layout_width(p.repo_table, "status") == .Some(200.0)
+            assert layout_width(p.repo_table, "name") == .Some(320.0)
+            assert layout_is_hidden(p.repo_table, "description")
+            assert !p.repo_table.auto_width
+            assert p.repo_table.full_width
+            assert p.open_browser == .Some("C:\\Program Files\\Chrome\\chrome.exe")
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "settings parse clamps and sanitizes unknown legacy data" {
+    let text = "{\"theme\":\"light\",\"font_scale\":9.0,\"concurrency\":99,\"details_width\":10.0,\"repo_table\":{\"order\":[\"status\",\"status\",\"bogus\",\"name\"],\"widths\":{\"status\":5.0,\"bogus\":300.0},\"hidden\":[\"name\",\"description\",\"description\"],\"full_width\":true},\"unknown_field\":123}"
+    match settings_parse(text) {
+        .Ok(s) => {
+            assert s.theme is .Light
+            assert s.skin is .Default
+            assert s.font_scale == 1.5
+            assert s.concurrency == 8u64
+            assert s.details_width == 300.0
+            assert s.repo_table.order[0] == "name"
+            assert s.repo_table.order.len() == 5u64
+            assert !vec_str_contains(s.repo_table.order.view_of(), "bogus")
+            assert layout_width(s.repo_table, "status") == .Some(60.0)
+            assert layout_width(s.repo_table, "bogus") == .None
+            assert s.repo_table.hidden.len() == 1u64
+            assert s.repo_table.hidden[0] == "description"
+            assert s.repo_table.auto_width
+            assert s.repo_table.full_width
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "settings parse rejects invalid json and bad enum values" {
+    assert settings_parse("{oops}").is_err()
+    assert settings_parse("{\"theme\":\"neon\"}").is_err()
+    assert settings_parse("{\"skin\":\"plastic\"}").is_err()
+    assert settings_parse("{\"start_page\":\"nope\"}").is_err()
+    assert settings_parse("{\"theme\":\"dark\"} trailing").is_err()
+}
+
+test "settings older layouts default auto width on" {
+    match settings_parse("{\"repo_table\":{\"order\":[\"name\"],\"widths\":{},\"hidden\":[],\"full_width\":true}}") {
+        .Ok(s) => {
+            assert s.repo_table.auto_width
+            assert s.repo_table.full_width
+        },
+        .Err(_) => assert false,
+    }
+    match settings_parse("{\"repo_table\":{\"order\":[\"name\"]}}") {
+        .Ok(s) => {
+            assert s.repo_table.auto_width
+            assert s.repo_table.full_width
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "config_dir and log_dir honor environment overrides" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("GFS_CONFIG_DIR", "C:\\custom\\cfg")
+        assert config_dir() == "C:\\custom\\cfg"
+        std.sys.Env.Test.unset("GFS_CONFIG_DIR")
+        std.sys.Env.Test.set("APPDATA", "C:\\Users\\me\\AppData\\Roaming")
+        assert config_dir() == "C:\\Users\\me\\AppData\\Roaming\\github-fork-sync"
+
+        std.sys.Env.Test.set("GFS_LOG_DIR", "D:\\logs")
+        assert log_dir() == "D:\\logs"
+        std.sys.Env.Test.unset("GFS_LOG_DIR")
+        std.sys.Env.Test.set("LOCALAPPDATA", "C:\\Users\\me\\AppData\\Local")
+        assert log_dir() == "C:\\Users\\me\\AppData\\Local\\github-fork-sync\\logs"
+    }
+}
+
+test "settings store saves atomically, loads and backs up corrupt files" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let path = "/tmp/gfs-cfg/settings.json"
+        let custom = settings_default()
+        custom.theme = .Dark
+        custom.concurrency = 2u64
+        let store = SettingsStore { path: path.clone(), value: custom.clone() }
+        let saved = settings_store_save(store)
+        assert saved.is_none()
+        assert (std.sys.Fs.exists(path) ?? false)
+        assert !(std.sys.Fs.exists("/tmp/gfs-cfg/settings.json.tmp") ?? true)
+        let text = std.sys.Fs.read_text(path) ?? ""
+        assert text.contains("\"theme\": \"dark\"")
+        assert text.contains("\"concurrency\": 2")
+
+        let (loaded, warning) = settings_store_load_from(path)
+        assert warning.is_none()
+        assert loaded.value.theme is .Dark
+        assert loaded.value.concurrency == 2u64
+
+        // 损坏文件：备份为 *.bak-<ts> 并回落默认值。
+        let _ = std.sys.Fs.write(path, std.bytes.of_str("{broken")) ?? ()
+        let (fallback, warn2) = settings_store_load_from(path)
+        assert warn2.is_some()
+        match warn2 {
+            .Some(w) => {
+                assert w.contains("设置文件无法读取，已备份为")
+                assert w.contains("settings.json.bak-0")
+            },
+            .None => assert false,
+        }
+        assert fallback.value.theme is .System
+        assert !(std.sys.Fs.exists(path) ?? true)
+        assert (std.sys.Fs.exists("/tmp/gfs-cfg/settings.json.bak-0") ?? false)
+    }
+}
+
+test "vault json is compact and roundtrips" {
+    let v = Vault {
+        active_id: .Some("t1"),
+        tokens: [
+            TokenEntry { id: "t1", name: "work", value: "ghp_1234567890abcdef" },
+            TokenEntry { id: "t2", name: "home", value: "ghp_fedcba0987654321" },
+        ],
+    }
+    let text = vault_json_encode(v)
+    assert text == "{\"active_id\":\"t1\",\"tokens\":[{\"id\":\"t1\",\"name\":\"work\",\"value\":\"ghp_1234567890abcdef\"},{\"id\":\"t2\",\"name\":\"home\",\"value\":\"ghp_fedcba0987654321\"}]}"
+    match vault_json_decode(text) {
+        .Ok(p) => {
+            assert p.active_id == .Some("t1")
+            assert p.tokens.len() == 2u64
+            assert p.tokens[1].name == "home"
+        },
+        .Err(_) => assert false,
+    }
+    let empty = Vault {}
+    assert vault_json_encode(empty) == "{\"active_id\":null,\"tokens\":[]}"
+    // active_id 指向不存在的条目且有 token 时保留首个可用；空 vault 清空 active_id。
+    match vault_json_decode("{\"active_id\":\"missing\"}") {
+        .Ok(p) => assert p.active_id == .None,
+        .Err(_) => assert false,
+    }
+    match vault_json_decode("{\"active_id\":null,\"tokens\":[{\"id\":\"x\",\"name\":\"n\",\"value\":\"v\"}]}") {
+        .Ok(p) => {
+            match vault_active(p) {
+                .Some(t) => assert t.id == "x",
+                .None => assert false,
+            }
+        },
+        .Err(_) => assert false,
+    }
+    assert vault_json_decode("not json").is_err()
+    assert vault_json_decode("{\"tokens\":[{\"id\":\"x\"}]}").is_err()
+}
+
+test "vault mutations add activate remove" {
+    let v = Vault {}
+    let id1 = vault_add(mut v, 1000i64, "work", "ghp_a")
+    assert !id1.is_empty()
+    assert v.active_id == .Some(id1.clone())
+    let id2 = vault_add(mut v, 2000i64, "home", "ghp_b")
+    assert v.active_id == .Some(id2.clone())
+    assert v.tokens.len() == 2u64
+    vault_set_active(mut v, id1)
+    assert v.active_id == .Some(id1.clone())
+    vault_set_active(mut v, "missing")
+    assert v.active_id == .Some(id1.clone())
+    vault_remove(mut v, id1)
+    assert v.tokens.len() == 1u64
+    assert v.active_id == .Some(id2.clone())
+    vault_remove(mut v, id2)
+    assert v.tokens.len() == 0u64
+    assert v.active_id.is_none()
+}
+
+test "vault store encrypts, loads, backs up corrupt ciphertext and payloads" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, TestCipher } {
+        let path = "/tmp/gfs-vault/tokens.dat"
+        let store = vault_store_at(path)
+        let v = Vault {
+            active_id: .Some("a"),
+            tokens: [TokenEntry { id: "a", name: "work", value: "ghp_super_secret_value" }],
+        }
+        let saved = vault_store_save(store, v)
+        assert saved.is_none()
+        let bytes = std.sys.Fs.read(path) ?? []
+        assert bytes.len() > 1u64
+        assert bytes[0] == 0xA7u8
+        let on_disk = std.text.from_utf8_lossy(bytes.view_of())
+        assert !on_disk.contains("ghp_super_secret_value")
+
+        let (loaded, warning) = vault_store_load(store)
+        assert warning.is_none()
+        assert loaded.active_id == .Some("a")
+        assert loaded.tokens.len() == 1u64
+        assert loaded.tokens[0].value == "ghp_super_secret_value"
+
+        // 无法解密：备份并告警。
+        let garbage: Vec<u8> = [0u8, 1u8, 2u8]
+        let _ = std.sys.Fs.write(path, garbage) ?? ()
+        let (bad, warn) = vault_store_load(store)
+        assert bad.tokens.len() == 0u64
+        match warn {
+            .Some(w) => {
+                assert w.contains("无法用当前 Windows 用户解密")
+                assert w.contains("tokens.dat.bak-0")
+            },
+            .None => assert false,
+        }
+        assert (std.sys.Fs.exists("/tmp/gfs-vault/tokens.dat.bak-0") ?? false)
+        assert !(std.sys.Fs.exists(path) ?? true)
+
+        // 能解密但 JSON 损坏：同样备份并告警。
+        let bad_plain: Vec<u8> = std.bytes.of_str("{not-vault-json")
+        let cipher_bytes: Vec<u8> = []
+        cipher_bytes.push(0xA7u8)
+        for i in 0..bad_plain.len() { cipher_bytes.push(bad_plain[i] ^ 0x5Au8) }
+        let _ = std.sys.Fs.write(path, cipher_bytes) ?? ()
+        let (bad2, warn2) = vault_store_load(store)
+        assert bad2.tokens.len() == 0u64
+        match warn2 {
+            .Some(w) => {
+                assert w.contains("内容损坏")
+                assert w.contains("已备份原文件")
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "log redaction removes secrets and github token shapes" {
+    let out = log_redact("auth=ghp_secretvalue line ghp_abcdef123456 github_pat_ABC_123", "ghp_secretvalue")
+    assert !out.contains("secretvalue")
+    assert !out.contains("abcdef123456")
+    assert !out.contains("ABC_123")
+    assert out.contains("ghp_***")
+    assert out.contains("github_pat_***")
+    assert log_redact("plain message", "tok") == "plain message"
+}

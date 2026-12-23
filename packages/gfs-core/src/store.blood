@@ -1,0 +1,735 @@
+namespace gfs_core;
+
+// ============================================================================
+// settings.json / tokens.dat 持久化（与参考端 gfs-settings / gfs-vault 严格兼容）
+// ============================================================================
+
+priv fn io_err_text(e: std.sys.IoError) -> str {
+    std.text.show(e)
+}
+
+pub struct StoreError {
+    pub message: str = "",
+}
+
+pub struct SettingsStore {
+    pub path: str = "",
+    pub value: Settings = Settings {},
+}
+
+pub struct VaultStore {
+    pub path: str = "",
+}
+
+// ---------------------------------------------------------------------------
+// 路径与目录
+// ---------------------------------------------------------------------------
+
+pub fn path_join(a: str, b: str) -> str {
+    if a.is_empty() { return b.clone() }
+    let last = a.byte(a.len - 1u64)
+    if last == 92u8 || last == 47u8 {
+        "${a}${b}"
+    } else {
+        "${a}\\${b}"
+    }
+}
+
+pub fn path_parent(path: str) -> str {
+    let i: u64 = path.len
+    while i > 0u64 {
+        i -= 1u64
+        let b = path.byte(i)
+        if b == 92u8 || b == 47u8 {
+            return path[0u64..i].clone()
+        }
+    }
+    ""
+}
+
+/// 配置目录：`GFS_CONFIG_DIR` 优先，否则 `%APPDATA%\github-fork-sync`。
+pub fn config_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("GFS_CONFIG_DIR") {
+        .Some(d) => d,
+        .None => match std.sys.Env.var("APPDATA") {
+            .Some(a) => path_join(a, "github-fork-sync"),
+            .None => "github-fork-sync",
+        },
+    }
+}
+
+/// 日志目录：`GFS_LOG_DIR` 优先，否则 `%LOCALAPPDATA%\github-fork-sync\logs`。
+pub fn log_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("GFS_LOG_DIR") {
+        .Some(d) => d,
+        .None => match std.sys.Env.var("LOCALAPPDATA") {
+            .Some(a) => path_join(path_join(a, "github-fork-sync"), "logs"),
+            .None => "github-fork-sync\\logs",
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings 清洗
+// ---------------------------------------------------------------------------
+
+pub fn settings_clamp(mut s: Settings) {
+    s.font_scale = clamp_f32(s.font_scale, 0.8, 1.5)
+    if s.concurrency < 2u64 { s.concurrency = 2u64 }
+    if s.concurrency > 8u64 { s.concurrency = 8u64 }
+    s.details_width = clamp_f32(s.details_width, 300.0, 560.0)
+    s.repo_table = table_layout_sanitize(s.repo_table)
+    match s.open_browser {
+        .Some(exe) => {
+            if exe.trim().is_empty() {
+                s.open_browser = .None
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn table_layout_sanitize(layout: TableLayout) -> TableLayout {
+    let order: Vec<str> = []
+    for key in layout.order {
+        if is_repo_column_key(key) && !vec_str_contains(order.view_of(), key) {
+            order.push(key.clone())
+        }
+    }
+    for key in repo_column_keys() {
+        if !vec_str_contains(order.view_of(), key) {
+            order.push(key.clone())
+        }
+    }
+    // name 列恒第一。
+    let name_ix: u64 = 0u64
+    for i in 0..order.len() {
+        if order[i] == "name" { name_ix = i }
+    }
+    if name_ix > 0u64 {
+        let name = order[name_ix].clone()
+        let rebuilt: Vec<str> = []
+        rebuilt.push(name)
+        for i in 0..order.len() {
+            if i != name_ix { rebuilt.push(order[i].clone()) }
+        }
+        order = rebuilt
+    }
+
+    let widths: Vec<(str, f32)> = []
+    for w in layout.widths {
+        if is_repo_column_key(w.0) && f32_is_finite(w.1) && !tuple_width_contains(widths, w.0) {
+            widths.push((w.0.clone(), clamp_f32(w.1, 60.0, 900.0)))
+        }
+    }
+
+    let hidden: Vec<str> = []
+    for key in layout.hidden {
+        if is_repo_column_key(key) && key != "name" && !vec_str_contains(hidden, key) {
+            hidden.push(key.clone())
+        }
+    }
+
+    TableLayout {
+        order,
+        widths,
+        hidden,
+        auto_width: layout.auto_width,
+        full_width: layout.full_width,
+    }
+}
+
+priv fn f32_is_finite(x: f32) -> bool {
+    x == x && x < 3.4e38 && x > -3.4e38
+}
+
+pub fn vec_str_contains(v: [str], s: str) -> bool {
+    for x in v {
+        if x == s { return true }
+    }
+    false
+}
+
+priv fn tuple_width_contains(v: [(str, f32)], key: str) -> bool {
+    for x in v {
+        if x.0 == key { return true }
+    }
+    false
+}
+
+pub fn layout_is_hidden2(layout: TableLayout, key: str) -> bool {
+    vec_str_contains(layout.hidden.view_of(), key)
+}
+
+pub fn layout_width2(layout: TableLayout, key: str) -> Option<f32> {
+    for w in layout.widths {
+        if w.0 == key { return .Some(w.1) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// settings JSON 解析
+// ---------------------------------------------------------------------------
+
+priv fn st_validate_doc(root: std.json.Cursor) fails { std.json.Bad } {
+    let checker = root
+    checker.skip_value()?
+    if !checker.at_end() {
+        fail std.json.Bad { at: checker.offset(), field: .None, expected: "end of input", found: .Other }
+    }
+}
+
+priv fn st_bad(expected: str) -> std.json.Bad {
+    std.json.Bad { at: 0u64, field: .None, expected: expected.clone(), found: .Other }
+}
+
+priv fn st_parse_theme(root: std.json.Cursor) -> ThemePref fails { std.json.Bad } {
+    match root.opt_str("theme")? {
+        .Some(s) => {
+            if s == "system" { .System }
+            else if s == "light" { .Light }
+            else if s == "dark" { .Dark }
+            else { fail st_bad("theme") }
+        },
+        .None => .System,
+    }
+}
+
+priv fn st_parse_skin(root: std.json.Cursor) -> SkinPref fails { std.json.Bad } {
+    match root.opt_str("skin")? {
+        .Some(s) => {
+            if s == "default" { .Default }
+            else if s == "mono" { .Mono }
+            else { fail st_bad("skin") }
+        },
+        .None => .Default,
+    }
+}
+
+priv fn st_parse_page(root: std.json.Cursor) -> Page fails { std.json.Bad } {
+    match root.opt_str("start_page")? {
+        .Some(s) => {
+            if s == "repos" { .Repos }
+            else if s == "tokens" { .Tokens }
+            else if s == "settings" { .Settings }
+            else { fail st_bad("start_page") }
+        },
+        .None => .Repos,
+    }
+}
+
+priv fn st_read_str_array(mut c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    while true {
+        match c.next_elem()? {
+            .Some(el) => out.push(el.as_str()?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn st_parse_repo_table(root: std.json.Cursor) -> TableLayout fails { std.json.Bad } {
+    let order: Vec<str> = match root.opt_field("order")? {
+        .Some(c0) => {
+            let c = c0.clone()
+            st_read_str_array(mut c)?
+        },
+        .None => repo_column_keys(),
+    }
+    let widths: Vec<(str, f32)> = match root.opt_field("widths")? {
+        .Some(c0) => {
+            let c = c0.clone()
+            let out: Vec<(str, f32)> = []
+            while true {
+                match c.next_field()? {
+                    .Some(f) => {
+                        let key = f.key_str()?
+                        let val = f.value.as_f64()?.to_f32()
+                        out.push((key, val))
+                    },
+                    .None => break,
+                }
+            }
+            out
+        },
+        .None => [],
+    }
+    let hidden: Vec<str> = match root.opt_field("hidden")? {
+        .Some(c0) => {
+            let c = c0.clone()
+            st_read_str_array(mut c)?
+        },
+        .None => [],
+    }
+    // 字段级 #[serde(default = "default_true")]：缺失时为 true。
+    let auto_width: bool = match root.opt_field("auto_width")? {
+        .Some(c) => c.as_bool()?,
+        .None => true,
+    }
+    let full_width: bool = match root.opt_field("full_width")? {
+        .Some(c) => c.as_bool()?,
+        .None => true,
+    }
+    TableLayout { order, widths, hidden, auto_width, full_width }
+}
+
+priv fn st_parse_window(root: std.json.Cursor) -> Option<SavedWindow> fails { std.json.Bad } {
+    match root.opt_field("window")? {
+        .None => .None,
+        .Some(c) => {
+            if (c.kind()?) is .Null { return .None }
+            let x = c.field("x")?.as_f64()?.to_f32()
+            let y = c.field("y")?.as_f64()?.to_f32()
+            let width = c.field("width")?.as_f64()?.to_f32()
+            let height = c.field("height")?.as_f64()?.to_f32()
+            let maximized = c.field("maximized")?.as_bool()?
+            .Some(SavedWindow { x, y, width, height, maximized })
+        },
+    }
+}
+
+priv fn settings_parse_raw(text: str) -> Settings fails { std.json.Bad } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    st_validate_doc(root)?
+    let theme = st_parse_theme(root)?
+    let skin = st_parse_skin(root)?
+    let font_scale: f32 = match root.opt_field("font_scale")? {
+        .Some(c) => c.as_f64()?.to_f32(),
+        .None => 1.0,
+    }
+    let concurrency: u64 = match root.opt_field("concurrency")? {
+        .Some(c) => c.as_u64()?,
+        .None => 4u64,
+    }
+    let nav_expanded: bool = match root.opt_field("nav_expanded")? {
+        .Some(c) => c.as_bool()?,
+        .None => true,
+    }
+    let details_shown: bool = match root.opt_field("details_shown")? {
+        .Some(c) => c.as_bool()?,
+        .None => true,
+    }
+    let details_width: f32 = match root.opt_field("details_width")? {
+        .Some(c) => c.as_f64()?.to_f32(),
+        .None => 348.0,
+    }
+    let window = st_parse_window(root)?
+    let start_page = st_parse_page(root)?
+    let repo_table: TableLayout = match root.opt_field("repo_table")? {
+        .Some(c0) => {
+            let c = c0.clone()
+            if (c.kind()?) is .Null {
+                table_layout_default()
+            } else {
+                st_parse_repo_table(c)?
+            }
+        },
+        .None => table_layout_default(),
+    }
+    let open_browser: Option<str> = root.opt_str("open_browser")?
+    Settings {
+        theme,
+        skin,
+        font_scale,
+        concurrency,
+        nav_expanded,
+        details_shown,
+        details_width,
+        window,
+        start_page,
+        repo_table,
+        open_browser,
+    }
+}
+
+/// 解析 settings JSON 并清洗；失败返回错误文本。
+pub fn settings_parse(text: str) -> Result<Settings, StoreError> {
+    let r: Result<Settings, std.json.Bad> = try settings_parse_raw(text)
+    match r {
+        .Ok(s) => {
+            settings_clamp(mut s)
+            .Ok(s)
+        },
+        .Err(e) => .Err(StoreError { message: std.json.Bad.format(e) }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// settings JSON 输出（pretty，字段顺序与参考端一致）
+// ---------------------------------------------------------------------------
+
+priv fn json_f32(x: f32) -> str {
+    let s = "${x}"
+    if s.contains(".") || s.contains("e") || s.contains("E") { s } else { "${s}.0" }
+}
+
+priv fn push_indent(mut b: std.text.Builder, level: u64) {
+    for _ in 0..level { b.push_str("  ") }
+}
+
+pub fn settings_to_pretty_json(s: Settings) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\n")
+    b.push_str("  \"theme\": ${std.json.encode(theme_pref_key(s.theme))},\n")
+    b.push_str("  \"skin\": ${std.json.encode(skin_pref_key(s.skin))},\n")
+    b.push_str("  \"font_scale\": ${json_f32(s.font_scale)},\n")
+    b.push_str("  \"concurrency\": ${s.concurrency},\n")
+    b.push_str("  \"nav_expanded\": ${s.nav_expanded},\n")
+    b.push_str("  \"details_shown\": ${s.details_shown},\n")
+    b.push_str("  \"details_width\": ${json_f32(s.details_width)},\n")
+    match s.window {
+        .Some(w) => {
+            b.push_str("  \"window\": {\n")
+            b.push_str("    \"x\": ${json_f32(w.x)},\n")
+            b.push_str("    \"y\": ${json_f32(w.y)},\n")
+            b.push_str("    \"width\": ${json_f32(w.width)},\n")
+            b.push_str("    \"height\": ${json_f32(w.height)},\n")
+            b.push_str("    \"maximized\": ${w.maximized}\n")
+            b.push_str("  },\n")
+        },
+        .None => b.push_str("  \"window\": null,\n"),
+    }
+    b.push_str("  \"start_page\": ${std.json.encode(page_key(s.start_page))},\n")
+    b.push_str("  \"repo_table\": {\n")
+    b.push_str("    \"order\": [")
+    for i in 0..s.repo_table.order.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("\n      ${std.json.encode(s.repo_table.order[i])}")
+    }
+    if s.repo_table.order.len() > 0u64 { b.push_str("\n    ") }
+    b.push_str("],\n")
+    b.push_str("    \"widths\": {")
+    for i in 0..s.repo_table.widths.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("\n      ${std.json.encode(s.repo_table.widths[i].0)}: ${json_f32(s.repo_table.widths[i].1)}")
+    }
+    if s.repo_table.widths.len() > 0u64 { b.push_str("\n    ") }
+    b.push_str("},\n")
+    b.push_str("    \"hidden\": [")
+    for i in 0..s.repo_table.hidden.len() {
+        if i > 0u64 { b.push_str(",") }
+        b.push_str("\n      ${std.json.encode(s.repo_table.hidden[i])}")
+    }
+    if s.repo_table.hidden.len() > 0u64 { b.push_str("\n    ") }
+    b.push_str("],\n")
+    b.push_str("    \"auto_width\": ${s.repo_table.auto_width},\n")
+    b.push_str("    \"full_width\": ${s.repo_table.full_width}\n")
+    b.push_str("  },\n")
+    match s.open_browser {
+        .Some(exe) => b.push_str("  \"open_browser\": ${std.json.encode(exe)}\n"),
+        .None => b.push_str("  \"open_browser\": null\n"),
+    }
+    b.push_str("}")
+    std.text.Builder.finish(move b)
+}
+
+// ---------------------------------------------------------------------------
+// SettingsStore
+// ---------------------------------------------------------------------------
+
+pub fn settings_store_for_tests(value: Settings) -> SettingsStore {
+    let uid: u64 = std.sync.next_unique_id()
+    let path = "/tmp/github-fork-sync-test-settings-${uid}.json"
+    SettingsStore { path: path.clone(), value: value.clone() }
+}
+
+pub fn settings_store_load_from(path: str) -> (SettingsStore, Option<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let exists: bool = std.sys.Fs.exists(path) ?? false
+    if !exists {
+        return (SettingsStore { path: path.clone(), value: settings_default() }, .None)
+    }
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match read {
+        .Err(e) => (
+            SettingsStore { path: path.clone(), value: settings_default() },
+            .Some("设置文件读取失败：${io_err_text(e)}"),
+        ),
+        .Ok(bytes) => {
+            let text = std.text.from_utf8_lossy(bytes.view_of())
+            let parsed: Result<Settings, StoreError> = settings_parse(text)
+            match parsed {
+                .Ok(value) => (SettingsStore { path: path.clone(), value: value.clone() }, .None),
+                .Err(e) => {
+                    let stamp: i64 = std.time.wall_ns() / 1_000_000_000i64
+                    let backup = "${path}.bak-${stamp}"
+                    let _ = try { std.sys.Fs.rename(path, backup)? } catch { _ => () }
+                    (
+                        SettingsStore { path: path.clone(), value: settings_default() },
+                        .Some("设置文件无法读取，已备份为 ${backup}：${e.message}"),
+                    )
+                },
+            }
+        },
+    }
+}
+
+pub fn settings_store_load() -> (SettingsStore, Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    settings_store_load_from(path_join(config_dir(), "settings.json"))
+}
+
+pub fn settings_store_save(store: SettingsStore) -> Option<str> needs { std.sys.Fs } {
+    let dir = path_parent(store.path)
+    if !dir.is_empty() {
+        let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+        match mk {
+            .Err(e) => return .Some("创建设置目录失败：${io_err_text(e)}"),
+            .Ok(_) => (),
+        }
+    }
+    let json = settings_to_pretty_json(store.value)
+    let temp = "${store.path}.tmp"
+    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write(temp, std.bytes.of_str(json))
+    match wr {
+        .Err(e) => return .Some("写入设置文件失败：${io_err_text(e)}"),
+        .Ok(_) => (),
+    }
+    let rn: Result<(), std.sys.IoError> = try std.sys.Fs.rename(temp, store.path)
+    match rn {
+        .Err(e) => .Some("替换设置文件失败：${io_err_text(e)}"),
+        .Ok(_) => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vault（tokens.dat）
+// ---------------------------------------------------------------------------
+
+pub struct VaultError {
+    pub message: str = "",
+}
+
+pub fn vault_json_encode(v: Vault) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("{\"active_id\":")
+    match v.active_id {
+        .Some(id) => b.push_str(std.json.encode(id)),
+        .None => b.push_str("null"),
+    }
+    b.push_str(",\"tokens\":[")
+    for i in 0..v.tokens.len() {
+        if i > 0u64 { b.push_str(",") }
+        let t = v.tokens[i]
+        b.push_str("{\"id\":${std.json.encode(t.id)},\"name\":${std.json.encode(t.name)},\"value\":${std.json.encode(t.value)}}")
+    }
+    b.push_str("]}")
+    std.text.Builder.finish(move b)
+}
+
+priv fn vault_parse_raw(text: str) -> Vault fails { std.json.Bad } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    st_validate_doc(root)?
+    let active_id: Option<str> = match root.opt_field("active_id")? {
+        .Some(c) => {
+            if (c.kind()?) is .Null { .None } else { .Some(c.as_str()?) }
+        },
+        .None => .None,
+    }
+    let tokens: Vec<TokenEntry> = []
+    match root.opt_field("tokens")? {
+        .Some(arr0) => {
+            let arr = arr0.clone()
+            while true {
+                match arr.next_elem()? {
+                    .Some(el) => {
+                        let id = el.field("id")?.as_str()?
+                        let name = el.field("name")?.as_str()?
+                        let value = el.field("value")?.as_str()?
+                        tokens.push(TokenEntry { id, name, value })
+                    },
+                    .None => break,
+                }
+            }
+        },
+        .None => (),
+    }
+    Vault { active_id, tokens }
+}
+
+pub fn vault_json_decode(text: str) -> Result<Vault, VaultError> {
+    let r: Result<Vault, std.json.Bad> = try vault_parse_raw(text)
+    match r {
+        .Ok(v) => {
+            let vv = v
+            if vault_active(vv).is_none() {
+                vv.active_id = .None
+            }
+            .Ok(vv)
+        },
+        .Err(e) => .Err(VaultError { message: std.json.Bad.format(e) }),
+    }
+}
+
+pub fn vault_store_at(path: str) -> VaultStore {
+    VaultStore { path: path.clone() }
+}
+
+pub fn vault_store_new() -> VaultStore needs { std.sys.Env } {
+    VaultStore { path: path_join(config_dir(), "tokens.dat") }
+}
+
+pub fn vault_store_load(store: VaultStore) -> (Vault, Option<str>) needs { std.sys.Fs, std.sys.Clock, Cipher } {
+    let exists: bool = std.sys.Fs.exists(store.path) ?? false
+    if !exists { return (Vault {}, .None) }
+    let read: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(store.path)
+    match read {
+        .Err(e) => (Vault {}, .Some("Token 文件读取失败：${io_err_text(e)}")),
+        .Ok(bytes) => {
+            let plain: Result<Vec<u8>, CipherError> = try Cipher.unprotect(bytes.view_of())
+            match plain {
+                .Err(e) => (
+                    Vault {},
+                    .Some(vault_backup(store.path, "Token 文件无法用当前 Windows 用户解密，已备份原文件：DPAPI 错误码 ${e.code}")),
+                ),
+                .Ok(plain_bytes) => {
+                    let text = std.text.from_utf8_lossy(plain_bytes.view_of())
+                    let parsed: Result<Vault, VaultError> = vault_json_decode(text)
+                    match parsed {
+                        .Ok(v) => (v, .None),
+                        .Err(e) => (
+                            Vault {},
+                            .Some(vault_backup(store.path, "Token 文件内容损坏，已备份原文件：${e.message}")),
+                        ),
+                    }
+                },
+            }
+        },
+    }
+}
+
+priv fn vault_backup(path: str, message: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let stamp: i64 = std.time.wall_ns() / 1_000_000_000i64
+    let backup = "${path}.bak-${stamp}"
+    let rn: Result<(), std.sys.IoError> = try std.sys.Fs.rename(path, backup)
+    match rn {
+        .Ok(_) => "${message}（${backup}）",
+        .Err(e) => "${message}；备份失败：${io_err_text(e)}",
+    }
+}
+
+pub fn vault_store_save(store: VaultStore, vault: Vault) -> Option<str> needs { Cipher, std.sys.Fs } {
+    let dir = path_parent(store.path)
+    if !dir.is_empty() {
+        let mk: Result<(), std.sys.IoError> = try std.sys.Fs.make_dir_all(dir)
+        match mk {
+            .Err(e) => return .Some("创建 Token 目录失败：${io_err_text(e)}"),
+            .Ok(_) => (),
+        }
+    }
+    let json = vault_json_encode(vault)
+    let sealed: Result<Vec<u8>, CipherError> = try Cipher.protect(std.bytes.of_str(json).view_of())
+    let cb: Vec<u8> = match sealed {
+        .Ok(b) => b,
+        .Err(e) => return .Some("Token 加密失败：DPAPI 错误码 ${e.code}"),
+    }
+    let temp = "${store.path}.tmp"
+    let wr: Result<(), std.sys.IoError> = try std.sys.Fs.write(temp, cb)
+    match wr {
+        .Err(e) => return .Some("写入 Token 文件失败：${io_err_text(e)}"),
+        .Ok(_) => (),
+    }
+    let rn: Result<(), std.sys.IoError> = try std.sys.Fs.rename(temp, store.path)
+    match rn {
+        .Err(e) => .Some("替换 Token 文件失败：${io_err_text(e)}"),
+        .Ok(_) => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Vault 变更
+// ---------------------------------------------------------------------------
+
+pub fn vault_set_active(mut v: Vault, id: str) {
+    for t in v.tokens {
+        if t.id == id {
+            v.active_id = .Some(id.clone())
+            return
+        }
+    }
+}
+
+pub fn vault_add(mut v: Vault, now_ns: i64, name: str, value: str) -> str {
+    let counter: u64 = std.sync.next_unique_id()
+    let id = "${std.text.fmt_hex_u64_upper(now_ns.to_u64(), 16u64)}-${std.text.fmt_hex_u64_upper(counter, 16u64)}"
+    v.tokens.push(TokenEntry { id: id.clone(), name: name.clone(), value: value.clone() })
+    v.active_id = .Some(id.clone())
+    id
+}
+
+pub fn vault_remove(mut v: Vault, id: str) {
+    let kept: Vec<TokenEntry> = []
+    for t in v.tokens {
+        if t.id != id { kept.push(t.clone()) }
+    }
+    v.tokens = kept
+    let active_is_removed: bool = match v.active_id {
+        .Some(a) => a == id,
+        .None => false,
+    }
+    if active_is_removed {
+        v.active_id = if v.tokens.len() > 0u64 { .Some(v.tokens[0].id.clone()) } else { .None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 日志（带脱敏）
+// ---------------------------------------------------------------------------
+
+/// 将日志文本中的已知 Token 与 GitHub Token 形态子串替换为 `***`。
+pub fn log_redact(text: str, secret: str) -> str {
+    let out = text.clone()
+    if !secret.is_empty() {
+        out = out.replace(secret, "***")
+    }
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"] {
+        out = redact_prefix_tokens(out, prefix)
+    }
+    out
+}
+
+priv fn redact_prefix_tokens(text: str, prefix: str) -> str {
+    let out = text.clone()
+    let search_from: u64 = 0u64
+    while search_from < out.len {
+        let sub = out[search_from..out.len]
+        let p: Result<u64, std.NotFound> = try sub.find(prefix)
+        let rel: u64 = match p {
+            .Ok(v) => v,
+            .Err(_) => break,
+        }
+        let pos: u64 = search_from + rel
+        let start: u64 = pos + prefix.len
+        let end: u64 = start
+        while end < out.len {
+            let b = out.byte(end)
+            let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+            if !ok { break }
+            end += 1u64
+        }
+        if end > start {
+            out = "${out[0u64..pos]}${prefix}***${out[end..out.len]}"
+            search_from = pos + prefix.len + 3u64
+        } else {
+            search_from = pos + prefix.len
+        }
+    }
+    out
+}
+
+/// 追加一行日志到 `%LOCALAPPDATA%\github-fork-sync\logs\app.log`（或 `GFS_LOG_DIR`）。
+pub fn log_append(level: str, target: str, message: str, secret: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let dir = log_dir()
+    let _mkdir_ok: bool = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch { _ => false }
+    let path = path_join(dir, "app.log")
+    let stamp = format_ymd_hms(civil_from_unix(std.time.wall_ns() / 1_000_000_000i64, 0i64))
+    let safe = log_redact(message, secret)
+    let line = "${stamp} ${level} ${target}: ${safe}\n"
+    let old: str = std.sys.Fs.read_text(path) ?? ""
+    let _ = try { std.sys.Fs.write(path, std.bytes.of_str("${old}${line}"))? } catch { _ => () }
+}

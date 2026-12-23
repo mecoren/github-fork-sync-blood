@@ -1,0 +1,170 @@
+namespace gfs_core;
+
+// ============================================================================
+// 展示格式化（对应参考端 gfs-model::format）
+// ============================================================================
+
+/// Token 列表里显示的遮蔽形式：保留前 4 个与后 4 个字符。
+pub fn mask_token(value: str) -> str {
+    if value.is_empty() { return "—" }
+    let n: u64 = value.len
+    if n <= 12u64 {
+        let count: u64 = if n > 4u64 { n } else { 4u64 }
+        return std.text.repeat("•", count)
+    }
+    let start: u64 = char_offset(value, 4u64)
+    let end: u64 = char_offset_from_end(value, 4u64)
+    "${value[0u64..start]}••••${value[end..n]}"
+}
+
+priv fn char_offset(s: str, chars: u64) -> u64 {
+    let seen: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len && seen < chars {
+        i += 1u64
+        if s.is_char_boundary(i) { seen += 1u64 }
+    }
+    i
+}
+
+priv fn char_offset_from_end(s: str, chars: u64) -> u64 {
+    let seen: u64 = 0u64
+    let i: u64 = s.len
+    while i > 0u64 && seen < chars {
+        i -= 1u64
+        if s.is_char_boundary(i) { seen += 1u64 }
+    }
+    i
+}
+
+/// 主页短标签：GitHub 链接显示 `owner/repo`，其它链接显示去掉 `www.` 的主机名。
+pub fn homepage_label(value: str) -> Option<str> {
+    let t: str = value.trim().clone()
+    let lower = t.lower()
+    let prefix_len: u64 = if lower.starts_with("https://") {
+        8u64
+    } else if lower.starts_with("http://") {
+        7u64
+    } else {
+        return .None
+    }
+    let rest: str = t[prefix_len..t.len].clone()
+    // 空白字符不是合法 URL。
+    let rb: [u8] = std.bytes.of_str(rest)
+    for i in 0..rb.len {
+        let b = rb[i]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            return .None
+        }
+    }
+    let auth_end: u64 = first_of(rest, "/?#")
+    let authority: str = rest[0u64..auth_end].clone()
+    if authority.is_empty() { return .None }
+    let after_user: str = match rfind_char(authority, 64u8) {
+        .Some(p) => authority[(p + 1u64)..authority.len].clone(),
+        .None => authority.clone(),
+    }
+    if after_user.is_empty() { return .None }
+    // 去掉端口（IPv6 字面量原样保留）。
+    let raw_host: str = if after_user.byte(0u64) == 91u8 {
+        let close: Option<u64> = find_char(after_user, 93u8)
+        match close {
+            .Some(p) => after_user[0u64..(p + 1u64)].clone(),
+            .None => after_user.clone(),
+        }
+    } else {
+        match find_char(after_user, 58u8) {
+            .Some(p) => after_user[0u64..p].clone(),
+            .None => after_user.clone(),
+        }
+    }
+    let host: str = strip_www(raw_host)
+    if host.is_empty() { return .None }
+    if host.lower() == "github.com" {
+        let path_start: u64 = if auth_end < rest.len && rest.byte(auth_end) == 47u8 {
+            auth_end + 1u64
+        } else {
+            return .Some(host)
+        }
+        let sub: str = rest[path_start..rest.len].clone()
+        let path_end: u64 = path_start + first_of(sub, "?#")
+        let path: str = rest[path_start..path_end].clone()
+        let segs: Vec<str> = []
+        let cur: u64 = 0u64
+        for i in 0..path.len {
+            if path.byte(i) == 47u8 {
+                if i > cur {
+                    let seg: str = path[cur..i].clone()
+                    segs.push(seg)
+                }
+                cur = i + 1u64
+            }
+        }
+        if path.len > cur {
+            let seg: str = path[cur..path.len].clone()
+            segs.push(seg)
+        }
+        if segs.len() >= 2u64 {
+            return .Some("${segs[0]}/${segs[1]}")
+        }
+    }
+    .Some(host)
+}
+
+priv fn strip_www(host: str) -> str {
+    if host.len >= 4u64 && host[0u64..4u64].lower() == "www." {
+        let out: str = host[4u64..host.len].clone()
+        out
+    } else {
+        host.clone()
+    }
+}
+
+priv fn first_of(s: str, chars: str) -> u64 {
+    let i: u64 = 0u64
+    while i < s.len {
+        let b = s.byte(i)
+        for j in 0..chars.len {
+            if b == chars.byte(j) { return i }
+        }
+        i += 1u64
+    }
+    s.len
+}
+
+priv fn find_char(s: str, c: u8) -> Option<u64> {
+    let target: u64 = c.to_u64()
+    let i: u64 = 0u64
+    while i < s.len {
+        if s.byte(i).to_u64() == target { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rfind_char(s: str, c: u8) -> Option<u64> {
+    let target: u64 = c.to_u64()
+    let i: u64 = s.len
+    while i > 0u64 {
+        i -= 1u64
+        if s.byte(i).to_u64() == target { return .Some(i) }
+    }
+    .None
+}
+
+/// 中文相对时间。`now` 与 `updated` 均为 Unix 秒。
+pub fn relative_time(updated_secs: i64, now_secs: i64) -> str {
+    let diff: i64 = now_secs - updated_secs
+    let seconds: i64 = if diff < 0i64 { 0i64 } else { diff }
+    if seconds <= 59i64 { return "刚刚" }
+    if seconds <= 3599i64 { return "${seconds / 60i64} 分钟前" }
+    if seconds <= 86_399i64 { return "${seconds / 3600i64} 小时前" }
+    if seconds <= 2_591_999i64 { return "${seconds / 86_400i64} 天前" }
+    if seconds <= 31_535_999i64 { return "${seconds / 2_592_000i64} 个月前" }
+    "${seconds / 31_536_000i64} 年前"
+}
+
+/// 绝对时间（UTC，精确到分钟）。
+pub fn absolute_time(unix_secs: i64) -> str {
+    format_ymd_hm(civil_from_unix(unix_secs, 0i64))
+}

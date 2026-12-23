@@ -1,0 +1,904 @@
+namespace gfs_desktop;
+
+// ============================================================================
+// 应用状态与消息更新（FakeShell 可测；不直接触碰 FFI）
+// ============================================================================
+
+pub struct AppState {
+    pub session: gfs_core.Session,
+    pub search_text: str = "",
+    pub token_name: str = "",
+    pub token_value: str = "",
+    pub form_reveal: bool = false,
+    pub list: Option<ui.VList> = .None,
+    pub list_rev: u64 = 0xffff_ffff_ffff_ffffu64,
+    pub list_len: u64 = 0u64,
+    pub list_h: f32 = 0.0,
+    pub window_w: f32 = 1180.0,
+    pub window_h: f32 = 760.0,
+    pub has_origin: bool = false,
+    pub start_x: f32 = 0.0,
+    pub start_y: f32 = 0.0,
+    pub normal_x: f32 = 0.0,
+    pub normal_y: f32 = 0.0,
+    pub normal_w: f32 = 1180.0,
+    pub normal_h: f32 = 760.0,
+    pub host: u64 = 0u64,
+    pub hwnd: u64 = 0u64,
+    pub dark: bool = true,
+    pub system_light: bool = true,
+    pub reduce_motion: bool = false,
+    pub browsers: Vec<BrowserInfo> = [],
+    pub pending_jobs: Vec<RtJob> = [],
+    pub toast_started_ms: u64 = 0u64,
+    pub toast_seen_id: u64 = 0u64,
+    pub col_resize_key: str = "",
+    pub col_resize_start: f32 = 0.0,
+    pub col_resize_active: bool = false,
+    pub header_drag_key: str = "",
+    pub header_drag_active: bool = false,
+    pub header_drag_dx: f32 = 0.0,
+    pub browser_menu_open: bool = false,
+    pub maximized: bool = false,
+    pub want_focus_search: bool = false,
+    pub cli_theme: Option<gfs_core.ThemePref> = .None,
+    pub toast_due_ms: u64 = 0u64,
+}
+
+pub enum Msg {
+    Pump,
+    ThemeToggle,
+    CaptionMin,
+    CaptionMax,
+    CaptionClose,
+    Nav(gfs_core.Page),
+    NavToggle,
+    SearchChanged(str),
+    Reload,
+    CheckAll,
+    SyncSelected,
+    SelectAllVisible,
+    ToggleOnlyForks(bool),
+    Filter(gfs_core.StatusFilter),
+    ToggleDetails,
+    MoreMenu,
+    RowClick(u64),
+    RowMenu { row_ix: u64, x: f32, y: f32, column: Option<str> },
+    ToggleSync(u64),
+    HomepageOpen(str),
+    HeaderClick(str),
+    HeaderMenu { key: str, x: f32, y: f32 },
+    HeaderFit(str),
+    HeaderDrag { key: str, kind: ui.DragKind, dx: f32 },
+    HeaderResize { key: str, kind: ui.DragKind, dx: f32 },
+    MenuClick { index: u64, sub: bool },
+    MenuHover(u64),
+    MenuClose,
+    DetailsDrag { kind: ui.DragKind, x: f32 },
+    DetailsReset,
+    DetailCopy(bool),
+    DetailSync,
+    DetailOpen(str),
+    DetailMove(i64),
+    DetailEdge(bool),
+    ToastClear(u64),
+    TokenNameChanged(str),
+    TokenValueChanged(str),
+    TokenFormReveal,
+    TokenSave,
+    TokenEdit(str),
+    TokenCancel,
+    TokenActivate(str),
+    TokenReveal(str),
+    TokenDelete(str),
+    DialogConfirm,
+    DialogClose,
+    TokenMenuToggle,
+    TokenMenuClose,
+    ThemePick(gfs_core.ThemePref),
+    SkinPick(gfs_core.SkinPref),
+    FontPick(f32),
+    ConcurrencyPick(u64),
+    BrowserMenuOpen,
+    BrowserMenuClose,
+    BrowserPick(Option<str>),
+    WindowInfo { w: f32, h: f32, focused: bool },
+    FocusSearch,
+    ScrollBy(f32),
+    Escape,
+    Quit,
+}
+
+pub fn app_state_new(
+    session: gfs_core.Session,
+    system_light: bool,
+    reduce_motion: bool,
+    browsers: Vec<BrowserInfo>,
+) -> AppState {
+    let ww: f32 = 1180.0
+    let wh: f32 = 760.0
+    let has_origin: bool = false
+    let sx: f32 = 0.0
+    let sy: f32 = 0.0
+    let dark = theme_pref_is_dark(session.settings.value.theme, system_light)
+    match session.settings.value.window {
+        .Some(wb) => {
+            if wb.width >= 980.0 { ww = wb.width }
+            if wb.height >= 640.0 { wh = wb.height }
+            has_origin = true
+            sx = wb.x
+            sy = wb.y
+        },
+        .None => (),
+    }
+    let sess = session.clone()
+    sess.set_viewport_width(ww)
+    let maxed: bool = match sess.settings.value.window {
+        .Some(wb) => wb.maximized,
+        .None => false,
+    }
+    AppState {
+        session: sess,
+        search_text: "",
+        token_name: "",
+        token_value: "",
+        form_reveal: false,
+        list: .None,
+        list_rev: 0xffff_ffff_ffff_ffffu64,
+        list_len: 0u64,
+        list_h: 0.0,
+        window_w: ww,
+        window_h: wh,
+        has_origin,
+        start_x: sx,
+        start_y: sy,
+        normal_x: sx,
+        normal_y: sy,
+        normal_w: ww,
+        normal_h: wh,
+        host: 0u64,
+        hwnd: 0u64,
+        dark,
+        system_light,
+        reduce_motion,
+        browsers: browsers.clone(),
+        pending_jobs: [],
+        toast_started_ms: 0u64,
+        toast_seen_id: 0u64,
+        col_resize_key: "",
+        col_resize_start: 0.0,
+        col_resize_active: false,
+        header_drag_key: "",
+        header_drag_active: false,
+        header_drag_dx: 0.0,
+        browser_menu_open: false,
+        maximized: maxed,
+        want_focus_search: false,
+        cli_theme: .None,
+        toast_due_ms: 0u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 列表几何与滚动
+// ---------------------------------------------------------------------------
+
+pub fn app_list_height(s: AppState) -> f32 {
+    let fs = s.session.settings.value.font_scale
+    let fixed: f32 = 48.0 + 24.0 + 58.0 * fs + 78.0 + 12.0 + 44.0 + 8.0 + 36.0 + 30.0 + 16.0
+    let h: f32 = s.window_h - fixed
+    if h < 100.0 { 100.0 } else { h }
+}
+
+pub fn app_prepare(mut s: AppState) needs { std.sys.Clock } {
+    let want_h = app_list_height(s)
+    let len = s.session.table_data.len()
+    let rev = s.session.table_revision
+    if s.list.is_none() || s.list_rev != rev || s.list_len != len || (s.list_h - want_h).abs() > 0.5 {
+        let old_offset: i64 = match s.list {
+            .Some(l) => l.offset(),
+            .None => 0i64,
+        }
+        let heights: Vec<i64> = []
+        let heads: Vec<bool> = []
+        for _ in 0..len {
+            heights.push(ui.engine.units(40.0))
+            heads.push(false)
+        }
+        let list = ui.VList.from(len, 0u64, heights, heads, want_h, 0.0)
+        if old_offset > 0i64 {
+            let _ = list.scroll_to(old_offset)
+        }
+        s.list = .Some(list)
+        s.list_rev = rev
+        s.list_len = len
+        s.list_h = want_h
+    }
+    // 表单脚本（清空/填充）与搜索框同步。
+    match s.session.take_form_script() {
+        .Some(.Clear) => {
+            s.token_name = ""
+            s.token_value = ""
+            s.form_reveal = false
+        },
+        .Some(.Fill { name, value }) => {
+            s.token_name = name
+            s.token_value = value
+            s.form_reveal = false
+        },
+        .None => (),
+    }
+    if s.search_text != s.session.query {
+        s.search_text = s.session.query.clone()
+    }
+    apply_toast_clock(mut s)
+    // 详情行键盘移动后滚动到目标行。
+    match s.session.take_scroll_target() {
+        .Some(index) => {
+            let top: i64 = ui.engine.units(40.0 * index.to_f32())
+            match s.list {
+                .Some(_) => {
+                    let _ = s.list_scroll_to(top)
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn AppState.list_scroll_to(mut s: AppState, y: i64) -> bool {
+    let has: bool = match s.list { .Some(_) => true, .None => false }
+    if !has { return false }
+    let l = match s.list { .Some(x) => x.clone(), .None => return false }
+    let moved = l.scroll_to(y)
+    s.list = .Some(l)
+    moved
+}
+
+pub fn AppState.list_scroll_by(mut s: AppState, dy: f32) -> bool {
+    let has: bool = match s.list { .Some(_) => true, .None => false }
+    if !has { return false }
+    let l = match s.list { .Some(x) => x.clone(), .None => return false }
+    let moved = l.scroll_by(dy)
+    s.list = .Some(l)
+    moved
+}
+
+fn apply_toast_clock(mut s: AppState) needs { std.sys.Clock } {
+    let now_ms: u64 = std.time.wall_ns().to_u64() / 1_000_000u64
+    match s.session.toast {
+        .Some(t) => {
+            if t.id != s.toast_seen_id {
+                s.toast_seen_id = t.id
+                s.toast_started_ms = now_ms
+                s.toast_due_ms = now_ms + 5000u64
+            }
+        },
+        .None => {
+            s.toast_seen_id = 0u64
+            s.toast_due_ms = 0u64
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 副作用处理
+// ---------------------------------------------------------------------------
+
+pub fn AppState.apply_effects(mut s: AppState, effects: Vec<gfs_core.Effect>) needs { GfsPlatform, std.sys.Fs, std.sys.Clock } {
+    let owned_effects = effects.clone()
+    for e in move owned_effects {
+        match e {
+            .StartLoad { session, token, concurrency } => {
+                s.pending_jobs.push(RtJob.Load { session, token, concurrency })
+            },
+            .StartCheck { session, token, rows, concurrency } => {
+                s.pending_jobs.push(RtJob.Check { session, token, repos: rows, concurrency })
+            },
+            .StartSync { session, token, rows, .. } => {
+                s.pending_jobs.push(RtJob.Sync { session, token, repos: rows })
+            },
+            .CopyText(text) => {
+                let _ = GfsPlatform.copy_text(text, s.hwnd)
+            },
+            .OpenUrl(url) => {
+                let browser = s.session.settings.value.open_browser.clone()
+                let _ = GfsPlatform.open_url(url, browser)
+            },
+            .FocusSearch => {
+                s.want_focus_search = true
+            },
+            .ToastShown(id) => {
+                let _ = id
+                apply_toast_clock(mut s)
+            },
+            .FitColumn(key) => {
+                app_fit_column(mut s, key)
+            },
+        }
+    }
+    app_prepare(mut s)
+}
+
+fn estimate_text_px(text: str, font_pt: f32) -> f32 {
+    let px: f32 = 0.0
+    let font_scale: f32 = font_pt / 13.0
+    let bytes: [u8] = std.bytes.of_str(text)
+    for i in 0..bytes.len {
+        let b = bytes[i]
+        if b >= 0xE0u8 {
+            px += 13.0 * font_scale
+        } else if b < 0x80u8 {
+            px += 7.2 * font_scale
+        }
+    }
+    px
+}
+
+pub fn app_fit_column(mut s: AppState, key: str) -> f32 needs { GfsPlatform, std.sys.Fs, std.sys.Clock } {
+    let fs = s.session.settings.value.font_scale
+    let best: f32 = estimate_text_px(gfs_core.column_label(key), 12.5 * fs)
+    let cells = s.session.table_data.cells
+    for c in cells {
+        let text: str = if key == "name" {
+            c.name.clone()
+        } else if key == "status" {
+            c.status_text.clone()
+        } else if key == "updated" {
+            c.updated.clone()
+        } else if key == "description" {
+            match c.description { .Some(d) => d.clone(), .None => "—" }
+        } else if key == "homepage" {
+            match c.homepage { .Some(hp) => hp.0.clone(), .None => "—" }
+        } else {
+            ""
+        }
+        let w = estimate_text_px(text, 13.0 * fs)
+        if w > best { best = w }
+    }
+    let wanted = best + 28.0
+    let widths: Vec<(str, f32)> = [(key.clone(), wanted)]
+    let effects = s.session.apply_column_widths(widths.view_of())
+    s.apply_effects(effects)
+    wanted
+}
+
+pub fn AppState.apply_events(mut s: AppState, events: Vec<gfs_core.AppEvent>) needs {
+    GfsPlatform, std.sys.Fs, std.sys.Clock, std.sys.Env,
+} {
+    let effects = s.session.apply_events(events)
+    s.apply_effects(effects)
+}
+
+// ---------------------------------------------------------------------------
+// 列宽/列顺序辅助
+// ---------------------------------------------------------------------------
+
+pub struct AppCols {
+    pub keys: Vec<str> = [],
+    pub widths: Vec<f32> = [],
+}
+
+/// 自适应可见列与宽度：无横向滚动适配。
+/// - 先按最小宽度预算决定能显示的列（name 恒显示；其余按顺序尽量显示）；
+/// - `auto_width` 开启时，列宽总和超出可用宽度会先压缩非 name 列至最小宽度，
+///   再压缩 name；`full_width` 开启且未手动设定 name 宽度时由 name 吸收剩余空间。
+pub fn app_compute_columns(s: AppState) -> AppCols {
+    let layout = s.session.settings.value.repo_table
+    let budget = gfs_core.max_f32(s.session.table_width - 36.0, 80.0)
+    let all_keys = gfs_core.visible_keys(layout)
+    let fs_raw = s.session.settings.value.font_scale
+    let fs: f32 = if fs_raw < 0.8 { 0.8 } else { fs_raw }
+    let name_min: f32 = 180.0 * fs
+    let chosen: Vec<str> = []
+    let mins: Vec<f32> = []
+    let bases: Vec<f32> = []
+    let manual: Vec<bool> = []
+    chosen.push("name")
+    mins.push(name_min)
+    let stored_name = gfs_core.layout_width(layout, "name")
+    manual.push(stored_name.is_some())
+    let name_base: f32 = match stored_name {
+        .Some(w) => gfs_core.clamp_f32(w, 180.0, 900.0),
+        .None => 280.0,
+    }
+    bases.push(name_base)
+    let used_min: f32 = name_min
+    for i in 1..all_keys.len() {
+        let key = all_keys[i].clone()
+        let mn = gfs_core.min_width(key) * fs
+        if used_min + mn <= budget {
+            chosen.push(key.clone())
+            mins.push(mn)
+            let stored = gfs_core.layout_width(layout, key)
+            manual.push(stored.is_some())
+            let base: f32 = match stored {
+                .Some(w) => w,
+                .None => gfs_core.default_width(key),
+            }
+            bases.push(gfs_core.clamp_f32(base, gfs_core.min_width(key), gfs_core.max_width(key)))
+            used_min = used_min + mn
+        }
+    }
+    if !layout.auto_width {
+        return AppCols { keys: chosen, widths: bases }
+    }
+    let total: f32 = 0.0
+    for w in bases.clone() { total += w }
+    let over: f32 = total - budget
+    if over > 0.0 {
+        let slack: f32 = 0.0
+        for i in 1..bases.len() {
+            if !manual[i] { slack = slack + (bases[i] - mins[i]) }
+        }
+        if slack > 0.0 {
+            let factor = if over / slack > 1.0 { 1.0 } else { over / slack }
+            for i in 1..bases.len() {
+                if !manual[i] {
+                    bases[i] = bases[i] - (bases[i] - mins[i]) * factor
+                }
+            }
+        }
+        let total2: f32 = 0.0
+        for w in bases.clone() { total2 += w }
+        let over2: f32 = total2 - budget
+        if over2 > 0.0 && !manual[0] {
+            let room = bases[0] - mins[0]
+            if room > 0.0 {
+                bases[0] = bases[0] - gfs_core.min_f32(over2, room)
+            }
+        }
+    } else if layout.full_width {
+        if !manual[0] {
+            bases[0] = gfs_core.clamp_f32(bases[0] + (budget - total), 180.0, 900.0)
+        }
+    }
+    AppCols { keys: chosen, widths: bases }
+}
+
+pub fn app_layout_visible_keys(s: AppState) -> Vec<str> {
+    app_compute_columns(s).keys
+}
+
+pub fn app_column_width(s: AppState, key: str) -> f32 {
+    let cols = app_compute_columns(s)
+    for i in 0..cols.keys.len() {
+        if cols.keys[i] == key { return cols.widths[i] }
+    }
+    if key == "name" {
+        s.session.table_name_width()
+    } else {
+        match gfs_core.layout_width(s.session.settings.value.repo_table, key) {
+            .Some(w) => w,
+            .None => gfs_core.default_width(key),
+        }
+    }
+}
+
+pub fn app_column_at(s: AppState, local_x: f32) -> Option<str> {
+    let x0: f32 = local_x - 36.0
+    if x0 < 0.0 { return .None }
+    let cols = app_compute_columns(s)
+    let x: f32 = 0.0
+    for i in 0..cols.keys.len() {
+        let w = cols.widths[i]
+        if x0 >= x && x0 < x + w {
+            return .Some(cols.keys[i].clone())
+        }
+        x += w
+    }
+    .None
+}
+
+fn set_layout_width_direct(mut widths: Vec<(str, f32)>, key: str, value: f32) {
+    for i in 0..widths.len() {
+        if widths[i].0 == key {
+            widths[i].1 = value
+            return
+        }
+    }
+    widths.push((key.clone(), value))
+}
+
+pub fn AppState.reorder_column(mut s: AppState, key: str, dx: f32) needs { GfsPlatform, std.sys.Clock, std.sys.Fs } {
+    let keys = app_layout_visible_keys(s)
+    // 可移动列 = 去掉 name。
+    let movable: Vec<str> = []
+    for k in keys {
+        if k != "name" { movable.push(k.clone()) }
+    }
+    let start_ix: i64 = -1i64
+    for i in 0..movable.len() {
+        if movable[i] == key { start_ix = i.to_i64() }
+    }
+    if start_ix < 0i64 { return }
+    let si = start_ix.to_u64()
+    let x: f32 = 0.0
+    for i in 0..si { x += app_column_width(s, movable[i]) }
+    let key_w = app_column_width(s, key)
+    let target_center = x + key_w * 0.5 + dx
+    let acc: f32 = 0.0
+    let target: u64 = si
+    let best_dist: f32 = 1.0e30
+    for i in 0..movable.len() {
+        let w = app_column_width(s, movable[i])
+        let center = acc + w * 0.5
+        let dist = center - target_center
+        let abs = if dist < 0.0 { -dist } else { dist }
+        if abs < best_dist {
+            best_dist = abs
+            target = i
+        }
+        acc += w
+    }
+    if target == si { return }
+    let new_order: Vec<str> = []
+    for i in 0..movable.len() {
+        if i != si { new_order.push(movable[i].clone()) }
+    }
+    let _ = try { new_order.insert(target, key.clone())? } catch { _ => () }
+    let effects = s.session.set_column_order(new_order.view_of())
+    s.apply_effects(effects)
+}
+
+// ---------------------------------------------------------------------------
+// 更新函数
+// ---------------------------------------------------------------------------
+
+pub fn app_update(mut s: AppState, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs {
+    GfsPlatform, std.sys.Fs, std.sys.Clock, std.sys.Env, gfs_core.Cipher,
+} {
+    match move msg {
+        .Pump => {
+            let now_ms: u64 = std.time.wall_ns().to_u64() / 1_000_000u64
+            match s.session.toast {
+                .Some(t) => {
+                    if s.toast_due_ms > 0u64 && now_ms >= s.toast_due_ms {
+                        let e = s.session.clear_toast(t.id)
+                        s.apply_effects(e)
+                    }
+                },
+                .None => (),
+            }
+            // 跟随系统主题/减少动态效果/最大化状态。
+            if s.cli_theme.is_none() && s.session.settings.value.theme is .System {
+                let light = GfsPlatform.system_light()
+                if light != s.system_light {
+                    s.system_light = light
+                    let d = theme_pref_is_dark(.System, light)
+                    s.dark = d
+                }
+            }
+            if s.host != 0u64 {
+                let m = GfsPlatform.is_maximized(s.host)
+                s.maximized = m
+            }
+            if s.want_focus_search {
+                s.want_focus_search = false
+                cmds.focus(ui.key("root").child("titlebar").child("search"))
+            }
+            app_prepare(mut s)
+        },
+        .ThemeToggle => {
+            let next: gfs_core.ThemePref = if s.dark { .Light } else { .Dark }
+            s.cli_theme = .None
+            let e = s.session.set_theme(next)
+            s.dark = theme_pref_is_dark(next, s.system_light)
+            s.apply_effects(e)
+        },
+        .ThemePick(t) => {
+            s.cli_theme = .None
+            let e = s.session.set_theme(t)
+            s.dark = theme_pref_is_dark(t, s.system_light)
+            s.apply_effects(e)
+        },
+        .SkinPick(sk) => {
+            let e = s.session.set_skin(sk)
+            s.apply_effects(e)
+        },
+        .FontPick(f) => {
+            let e = s.session.set_font_scale(f)
+            s.apply_effects(e)
+        },
+        .ConcurrencyPick(n) => {
+            let e = s.session.set_concurrency(n)
+            s.apply_effects(e)
+        },
+        .CaptionMin => {
+            if s.host != 0u64 { GfsPlatform.minimize(s.host) }
+        },
+        .CaptionMax => {
+            if s.host != 0u64 {
+                GfsPlatform.toggle_maximize(s.host)
+                s.maximized = GfsPlatform.is_maximized(s.host)
+            }
+        },
+        .CaptionClose => {
+            if s.host != 0u64 { GfsPlatform.request_close(s.host) }
+        },
+        .Nav(p) => {
+            let e = s.session.set_page(p)
+            s.apply_effects(e)
+        },
+        .NavToggle => {
+            let e = s.session.toggle_nav()
+            s.apply_effects(e)
+        },
+        .SearchChanged(text) => {
+            s.search_text = text.clone()
+            let e = s.session.set_query(text)
+            s.apply_effects(e)
+        },
+        .Reload => {
+            let e = s.session.load_repos()
+            s.apply_effects(e)
+        },
+        .CheckAll => {
+            let e = s.session.check_status()
+            s.apply_effects(e)
+        },
+        .SyncSelected => {
+            let e = s.session.request_sync()
+            s.apply_effects(e)
+        },
+        .SelectAllVisible => {
+            let all = s.session.all_visible_selected()
+            let e = s.session.select_all_visible(!all)
+            s.apply_effects(e)
+        },
+        .ToggleOnlyForks(v) => {
+            let e = s.session.set_only_forks(v)
+            s.apply_effects(e)
+        },
+        .Filter(f) => {
+            let e = s.session.set_filter(f)
+            s.apply_effects(e)
+        },
+        .ToggleDetails => {
+            let e = s.session.toggle_details()
+            s.apply_effects(e)
+        },
+        .MoreMenu => {
+            let items = gfs_core.header_items(s.session, "name")
+            let px = if s.window_w > 300.0 { s.window_w - 290.0 } else { 8.0 }
+            s.session.table_menu = .Some(gfs_core.TableMenu { items, x: px, y: 150.0, open_sub: .None })
+            s.session.mark(.Menu)
+        },
+        .RowClick(id) => {
+            let e = s.session.select_detail(id)
+            s.apply_effects(e)
+        },
+        .RowMenu { row_ix, x, y, column } => {
+            let e = s.session.open_repo_row_menu(row_ix, column, x, y)
+            s.apply_effects(e)
+        },
+        .ToggleSync(id) => {
+            let checked = !s.session.is_sync_selected(id)
+            let e = s.session.set_sync_selected(id, checked)
+            s.apply_effects(e)
+        },
+        .HomepageOpen(url) => {
+            let browser = s.session.settings.value.open_browser.clone()
+            let _ = GfsPlatform.open_url(url, browser)
+        },
+        .HeaderClick(key) => {
+            match gfs_core.sort_key_for(key) {
+                .Some(k) => {
+                    let same = match s.session.sort.key {
+                        .Name => k is .Name,
+                        .Status => k is .Status,
+                        .Updated => k is .Updated,
+                        .Description => k is .Description,
+                        .Homepage => k is .Homepage,
+                    }
+                    let descending = if same { !s.session.sort.descending } else { k is .Updated }
+                    let e = s.session.set_sort(k, descending)
+                    s.apply_effects(e)
+                },
+                .None => (),
+            }
+        },
+        .HeaderMenu { key, x, y } => {
+            let e = s.session.open_repo_header_menu(key, x, y)
+            s.apply_effects(e)
+        },
+        .HeaderFit(key) => {
+            app_fit_column(mut s, key)
+        },
+        .HeaderResize { key, kind, dx } => {
+            if kind is .Start {
+                s.col_resize_key = key.clone()
+                s.col_resize_start = app_column_width(s, key)
+                s.col_resize_active = true
+            } else if kind is .Move {
+                if s.col_resize_active {
+                    let w = s.col_resize_start + dx
+                    let min_w = gfs_core.min_width(s.col_resize_key)
+                    let max_w = gfs_core.max_width(s.col_resize_key)
+                    let clamped: f32 = if w < min_w { min_w } else if w > max_w { max_w } else { w }
+                    set_layout_width_direct(mut s.session.settings.value.repo_table.widths, s.col_resize_key, clamped)
+                    s.session.refresh_geometry()
+                }
+            } else if kind is .End || kind is .Cancel {
+                if s.col_resize_active {
+                    let cur = app_column_width(s, s.col_resize_key)
+                    let widths: Vec<(str, f32)> = [(s.col_resize_key.clone(), cur)]
+                    let e = s.session.apply_column_widths(widths.view_of())
+                    s.apply_effects(e)
+                    s.col_resize_active = false
+                    s.col_resize_key = ""
+                }
+            }
+        },
+        .HeaderDrag { key, kind, dx } => {
+            if kind is .Start {
+                s.header_drag_key = key.clone()
+                s.header_drag_active = true
+                s.header_drag_dx = 0.0
+            } else if kind is .Move {
+                if s.header_drag_active { s.header_drag_dx = dx }
+            } else if kind is .End || kind is .Cancel {
+                if s.header_drag_active {
+                    let moved_key = s.header_drag_key.clone()
+                    let total_dx = s.header_drag_dx
+                    s.header_drag_active = false
+                    s.header_drag_key = ""
+                    s.header_drag_dx = 0.0
+                    if kind is .End && total_dx != 0.0 {
+                        s.reorder_column(moved_key, total_dx)
+                    }
+                }
+            }
+        },
+        .DetailsDrag { kind, x } => {
+            if kind is .Start {
+                let e = s.session.begin_details_drag(x)
+                s.apply_effects(e)
+            } else if kind is .Move {
+                let e = s.session.drag_details(x)
+                s.apply_effects(e)
+            } else {
+                let e = s.session.end_details_drag()
+                s.apply_effects(e)
+            }
+        },
+        .DetailsReset => {
+            let e = s.session.reset_details_width()
+            s.apply_effects(e)
+        },
+        .DetailCopy(details) => {
+            let e = s.session.copy_detail(details)
+            s.apply_effects(e)
+        },
+        .DetailSync => {
+            let e = s.session.toggle_detail_sync()
+            s.apply_effects(e)
+        },
+        .DetailOpen(url) => {
+            let browser = s.session.settings.value.open_browser.clone()
+            let _ = GfsPlatform.open_url(url, browser)
+        },
+        .DetailMove(delta) => {
+            let e = s.session.move_detail(delta)
+            s.apply_effects(e)
+        },
+        .DetailEdge(last) => {
+            let e = s.session.select_detail_edge(last)
+            s.apply_effects(e)
+        },
+        .MenuClick { index, sub } => {
+            let e = s.session.table_menu_click(index, sub)
+            s.apply_effects(e)
+        },
+        .MenuHover(index) => {
+            let e = s.session.table_menu_hover(index, false)
+            s.apply_effects(e)
+        },
+        .MenuClose => {
+            let e = s.session.close_table_menu()
+            s.apply_effects(e)
+        },
+        .ToastClear(id) => {
+            let e = s.session.clear_toast(id)
+            s.apply_effects(e)
+        },
+        .TokenNameChanged(v) => {
+            s.token_name = v
+        },
+        .TokenValueChanged(v) => {
+            s.token_value = v
+        },
+        .TokenFormReveal => {
+            s.form_reveal = !s.form_reveal
+        },
+        .TokenSave => {
+            let name = s.token_name.clone()
+            let value = s.token_value.clone()
+            let e = s.session.save_token(name, value)
+            s.apply_effects(e)
+        },
+        .TokenEdit(id) => {
+            let e = s.session.begin_edit_token(id)
+            s.apply_effects(e)
+        },
+        .TokenCancel => {
+            let e = s.session.cancel_edit_token()
+            s.apply_effects(e)
+        },
+        .TokenActivate(id) => {
+            let e = s.session.activate_token(id)
+            s.apply_effects(e)
+        },
+        .TokenReveal(id) => {
+            let e = s.session.toggle_revealed_token(id)
+            s.apply_effects(e)
+        },
+        .TokenDelete(id) => {
+            let e = s.session.open_delete_token(id)
+            s.apply_effects(e)
+        },
+        .DialogConfirm => {
+            let e = s.session.confirm_dialog()
+            s.apply_effects(e)
+        },
+        .DialogClose => {
+            let e = s.session.close_dialog()
+            s.apply_effects(e)
+        },
+        .TokenMenuToggle => {
+            let e = s.session.toggle_token_menu()
+            s.apply_effects(e)
+        },
+        .TokenMenuClose => {
+            let e = s.session.close_token_menu()
+            s.apply_effects(e)
+        },
+        .BrowserMenuOpen => {
+            s.browser_menu_open = true
+        },
+        .BrowserMenuClose => {
+            s.browser_menu_open = false
+        },
+        .BrowserPick(browser) => {
+            s.browser_menu_open = false
+            let e = s.session.set_open_browser(browser)
+            s.apply_effects(e)
+        },
+        .WindowInfo { w, h, focused } => {
+            let _ = focused
+            if w > 0.0 { s.window_w = w }
+            if h > 0.0 { s.window_h = h }
+            s.session.set_viewport_width(s.window_w)
+            app_prepare(mut s)
+        },
+        .FocusSearch => {
+            if s.session.page is .Repos {
+                s.want_focus_search = true
+                cmds.focus(ui.key("root").child("titlebar").child("search"))
+            }
+        },
+        .ScrollBy(dy) => {
+            let _ = s.list_scroll_by(dy)
+        },
+        .Escape => {
+            if s.session.dialog.is_some() {
+                let e = s.session.close_dialog()
+                s.apply_effects(e)
+            } else if s.session.table_menu.is_some() {
+                let e = s.session.close_table_menu()
+                s.apply_effects(e)
+            } else if s.session.token_menu_open {
+                let e = s.session.close_token_menu()
+                s.apply_effects(e)
+            } else if s.browser_menu_open {
+                s.browser_menu_open = false
+            }
+        },
+        .Quit => {
+            s.session.save_settings()
+            cmds.quit()
+        },
+    }
+    app_prepare(mut s)
+}

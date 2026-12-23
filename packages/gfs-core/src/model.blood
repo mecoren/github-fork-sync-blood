@@ -1,0 +1,534 @@
+namespace gfs_core;
+
+// ============================================================================
+// 仓库与状态模型（对应参考端 gfs-model）
+// ============================================================================
+
+@derive(Eq)
+pub struct RepoRow {
+    pub id: u64 = 0u64,
+    pub full_name: str = "",
+    pub owner: str = "",
+    pub name: str = "",
+    pub fork: bool = false,
+    pub description: str = "",
+    pub homepage: Option<str> = .None,
+    pub default_branch: str = "",
+    pub parent_full_name: Option<str> = .None,
+    pub parent_default_branch: Option<str> = .None,
+    pub html_url: str = "",
+    pub private: bool = false,
+    pub archived: bool = false,
+    pub stars: u64 = 0u64,
+    pub language: Option<str> = .None,
+    /// 默认分支最新一次提交的 Unix 秒时间戳；空仓库或读取失败为 `.None`。
+    pub latest_commit_at: Option<i64> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum StatusKind {
+    Unknown,
+    Checking,
+    Behind,
+    Ahead,
+    Latest,
+    Synced,
+    Problem,
+}
+
+@derive(Eq)
+pub struct RepoStatus {
+    pub kind: StatusKind = .Unknown,
+    pub behind: u64 = 0u64,
+    pub ahead: u64 = 0u64,
+    pub text: str = "",
+    pub detail: Option<str> = .None,
+}
+
+pub fn status_checking() -> RepoStatus {
+    RepoStatus { kind: .Checking, behind: 0u64, ahead: 0u64, text: "检查中…", detail: .None }
+}
+
+pub fn status_syncing() -> RepoStatus {
+    RepoStatus { kind: .Checking, behind: 0u64, ahead: 0u64, text: "同步中…", detail: .None }
+}
+
+pub fn status_behind(behind: u64, ahead: u64) -> RepoStatus {
+    let text = if ahead > 0u64 {
+        "落后 ${behind} 个提交 · 领先 ${ahead}"
+    } else {
+        "落后 ${behind} 个提交"
+    }
+    RepoStatus { kind: .Behind, behind, ahead, text, detail: .None }
+}
+
+pub fn status_ahead(ahead: u64) -> RepoStatus {
+    RepoStatus { kind: .Ahead, behind: 0u64, ahead, text: "领先 ${ahead} 个提交", detail: .None }
+}
+
+pub fn status_latest() -> RepoStatus {
+    RepoStatus { kind: .Latest, behind: 0u64, ahead: 0u64, text: "已是最新", detail: .None }
+}
+
+pub fn status_synced(text: str) -> RepoStatus {
+    RepoStatus { kind: .Synced, behind: 0u64, ahead: 0u64, text: text.clone(), detail: .None }
+}
+
+pub fn status_problem(text: str, detail: str) -> RepoStatus {
+    RepoStatus { kind: .Problem, behind: 0u64, ahead: 0u64, text: text.clone(), detail: .Some(detail.clone()) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum StatusFilter {
+    All,
+    Behind,
+    Ahead,
+    Latest,
+    Problem,
+}
+
+pub fn status_filter_matches(f: StatusFilter, kind: Option<StatusKind>) -> bool {
+    match f {
+        .All => true,
+        .Behind => match kind { .Some(k) => k is .Behind, .None => false },
+        .Ahead => match kind { .Some(k) => k is .Ahead, .None => false },
+        .Latest => match kind { .Some(k) => k is .Latest || k is .Synced, .None => false },
+        .Problem => match kind { .Some(k) => k is .Problem, .None => false },
+    }
+}
+
+pub fn status_filter_label(f: StatusFilter) -> str {
+    match f {
+        .All => "全部",
+        .Behind => "落后",
+        .Ahead => "领先",
+        .Latest => "最新",
+        .Problem => "异常",
+    }
+}
+
+pub fn status_filter_key(f: StatusFilter) -> str {
+    match f {
+        .All => "all",
+        .Behind => "behind",
+        .Ahead => "ahead",
+        .Latest => "latest",
+        .Problem => "problem",
+    }
+}
+
+@derive(Copy, Eq)
+pub struct StatusCounts {
+    pub all: u64 = 0u64,
+    pub behind: u64 = 0u64,
+    pub ahead: u64 = 0u64,
+    pub latest: u64 = 0u64,
+    pub problem: u64 = 0u64,
+}
+
+pub fn status_counts_get(c: StatusCounts, f: StatusFilter) -> u64 {
+    match f {
+        .All => c.all,
+        .Behind => c.behind,
+        .Ahead => c.ahead,
+        .Latest => c.latest,
+        .Problem => c.problem,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SortKey {
+    Name,
+    Status,
+    Updated,
+    Description,
+    Homepage,
+}
+
+@derive(Copy, Eq)
+pub struct SortOrder {
+    pub key: SortKey = .Updated,
+    pub descending: bool = true,
+}
+
+fn status_rank(kind: Option<StatusKind>) -> u64 {
+    match kind {
+        .None => 6u64,
+        .Some(k) => match k {
+            .Problem => 0u64,
+            .Checking => 1u64,
+            .Behind => 2u64,
+            .Ahead => 3u64,
+            .Synced => 4u64,
+            .Latest => 5u64,
+            .Unknown => 6u64,
+        },
+    }
+}
+
+fn opt_i64_cmp(a: Option<i64>, b: Option<i64>) -> i32 {
+    match a {
+        .None => match b { .None => 0i32, .Some(_) => -1i32 },
+        .Some(av) => match b {
+            .None => 1i32,
+            .Some(bv) => if av < bv { -1i32 } else if av > bv { 1i32 } else { 0i32 },
+        },
+    }
+}
+
+fn str_cmp(a: str, b: str) -> i32 {
+    let ab: [u8] = std.bytes.of_str(a)
+    let bb: [u8] = std.bytes.of_str(b)
+    let n: u64 = if ab.len < bb.len { ab.len } else { bb.len }
+    for i in 0..n {
+        if ab[i] < bb[i] { return -1i32 }
+        if ab[i] > bb[i] { return 1i32 }
+    }
+    if ab.len < bb.len { -1i32 } else if ab.len > bb.len { 1i32 } else { 0i32 }
+}
+
+fn homepage_lower(row: RepoRow) -> str {
+    match row.homepage {
+        .Some(s) => s.lower(),
+        .None => "",
+    }
+}
+
+fn row_matches_query(row: RepoRow, q: str) -> bool {
+    if q.is_empty() { return true }
+    if row.full_name.lower().contains(q) { return true }
+    row.description.lower().contains(q)
+}
+
+fn status_kind_of(s: Option<RepoStatus>) -> Option<StatusKind> {
+    match s {
+        .Some(x) => .Some(x.kind),
+        .None => .None,
+    }
+}
+
+fn row_cmp_for_sort(ai: u64, bi: u64, rows: [RepoRow], statuses: std.Map<u64, RepoStatus>, sort: SortOrder) -> i32 {
+    let a = rows[ai]
+    let b = rows[bi]
+    let c: i32 = match sort.key {
+        .Name => str_cmp(a.full_name.lower(), b.full_name.lower()),
+        .Description => str_cmp(a.description.lower(), b.description.lower()),
+        .Homepage => str_cmp(homepage_lower(a), homepage_lower(b)),
+        .Status => {
+            let ra = status_rank(status_kind_of(statuses.lookup(a.id)))
+            let rb = status_rank(status_kind_of(statuses.lookup(b.id)))
+            if ra < rb { -1i32 } else if ra > rb { 1i32 } else { 0i32 }
+        },
+        .Updated => opt_i64_cmp(a.latest_commit_at, b.latest_commit_at),
+    }
+    let ordered = if sort.descending { -c } else { c }
+    if ordered != 0 { return ordered }
+    // 稳定 tie-break：无论升降序都按 id 升序（与参考端 .then_with(id) 一致）。
+    if a.id < b.id { -1i32 } else if a.id > b.id { 1i32 } else { 0i32 }
+}
+
+/// 过滤（搜索 + Fork 开关 + 状态筛选）后排序，返回 `rows` 的索引（u64）。
+pub fn visible_indices(
+    rows: [RepoRow],
+    statuses: std.Map<u64, RepoStatus>,
+    query: str,
+    only_forks: bool,
+    filter: StatusFilter,
+    sort: SortOrder,
+) -> Vec<u64> {
+    let q = query.trim().lower()
+    let indices: Vec<u64> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let ok_status: bool = if filter is .All {
+            true
+        } else {
+            match statuses.lookup(r.id) {
+                .Some(st) => status_filter_matches(filter, .Some(st.kind)),
+                .None => false,
+            }
+        }
+        if (!only_forks || r.fork) && row_matches_query(r, q) && ok_status {
+            indices.push(i)
+        }
+    }
+    // 自写自底向上归并排序（稳定、O(n log n)，避免依赖闭包捕获 rows）。
+    let scratch: Vec<u64> = []
+    for _ in 0..indices.len() { scratch.push(0u64) }
+    let src = indices
+    let dst = scratch
+    let width: u64 = 1u64
+    let n: u64 = src.len()
+    while width < n {
+        let start: u64 = 0u64
+        while start < n {
+            let mid: u64 = if start + width < n { start + width } else { n }
+            let end: u64 = if start + 2u64 * width < n { start + 2u64 * width } else { n }
+            let left_i: u64 = start
+            let right_i: u64 = mid
+            for k in start..end {
+                if left_i < mid && (right_i >= end || row_cmp_for_sort(src[left_i], src[right_i], rows, statuses, sort) <= 0) {
+                    dst[k] = src[left_i]
+                    left_i += 1u64
+                } else {
+                    dst[k] = src[right_i]
+                    right_i += 1u64
+                }
+            }
+            start = end
+        }
+        for k in 0..n { src[k] = dst[k] }
+        width = width * 2u64
+    }
+    src
+}
+
+pub fn status_counts(rows: [RepoRow], statuses: std.Map<u64, RepoStatus>, query: str, only_forks: bool) -> StatusCounts {
+    let q = query.trim().lower()
+    let c = StatusCounts {}
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if only_forks && !r.fork { continue }
+        if !row_matches_query(r, q) { continue }
+        c.all += 1u64
+        match statuses.lookup(r.id) {
+            .Some(st) => match st.kind {
+                .Behind => c.behind += 1u64,
+                .Ahead => c.ahead += 1u64,
+                .Latest => c.latest += 1u64,
+                .Synced => c.latest += 1u64,
+                .Problem => c.problem += 1u64,
+                _ => (),
+            },
+            .None => (),
+        }
+    }
+    c
+}
+
+// ============================================================================
+// 设置、布局与 Vault 模型（对应 gfs-settings 与 gfs-vault）
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ThemePref {
+    System,
+    Light,
+    Dark,
+}
+
+pub fn theme_pref_key(t: ThemePref) -> str {
+    match t { .System => "system", .Light => "light", .Dark => "dark" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum SkinPref {
+    Default,
+    Mono,
+}
+
+pub fn skin_pref_key(s: SkinPref) -> str {
+    match s { .Default => "default", .Mono => "mono" }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Page {
+    Repos,
+    Tokens,
+    Settings,
+}
+
+pub fn page_key(p: Page) -> str {
+    match p { .Repos => "repos", .Tokens => "tokens", .Settings => "settings" }
+}
+
+@derive(Copy, Eq)
+pub struct SavedWindow {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub width: f32 = 1180.0,
+    pub height: f32 = 760.0,
+    pub maximized: bool = false,
+}
+
+pub fn repo_column_keys() -> Vec<str> {
+    ["name", "status", "updated", "description", "homepage"]
+}
+
+pub fn is_repo_column_key(k: str) -> bool {
+    k == "name" || k == "status" || k == "updated" || k == "description" || k == "homepage"
+}
+
+/// `order` 含全部 5 个非固定列的排列（name 恒第一），渲染可见列时跳过 `hidden`；
+/// `widths` 存手动列宽覆盖（键唯一），`auto_width` / `full_width` 对应参考端 `TableLayout`。
+pub struct TableLayout {
+    pub order: Vec<str> = [],
+    pub widths: Vec<(str, f32)> = [],
+    pub hidden: Vec<str> = [],
+    pub auto_width: bool = true,
+    pub full_width: bool = false,
+}
+
+pub fn table_layout_default() -> TableLayout {
+    TableLayout {
+        order: repo_column_keys(),
+        widths: [],
+        hidden: [],
+        auto_width: true,
+        full_width: false,
+    }
+}
+
+pub struct Settings {
+    pub theme: ThemePref = .System,
+    pub skin: SkinPref = .Default,
+    pub font_scale: f32 = 1.0,
+    pub concurrency: u64 = 4u64,
+    pub nav_expanded: bool = true,
+    pub details_shown: bool = true,
+    pub details_width: f32 = 348.0,
+    pub window: Option<SavedWindow> = .None,
+    pub start_page: Page = .Repos,
+    pub repo_table: TableLayout = table_layout_default(),
+    pub open_browser: Option<str> = .None,
+}
+
+pub fn settings_default() -> Settings {
+    Settings {}
+}
+
+pub struct TokenEntry {
+    pub id: str = "",
+    pub name: str = "",
+    pub value: str = "",
+}
+
+pub struct Vault {
+    pub active_id: Option<str> = .None,
+    pub tokens: Vec<TokenEntry> = [],
+}
+
+pub fn vault_active(v: Vault) -> Option<TokenEntry> {
+    match v.active_id {
+        .Some(id) => {
+            for t in v.tokens {
+                if t.id == id { return .Some(t.clone()) }
+            }
+            if v.tokens.len() > 0u64 { .Some(v.tokens[0].clone()) } else { .None }
+        },
+        .None => if v.tokens.len() > 0u64 { .Some(v.tokens[0].clone()) } else { .None },
+    }
+}
+
+// ============================================================================
+// API 错误与 Cipher 服务抽象
+// ============================================================================
+
+@derive(Eq)
+pub struct ApiError {
+    pub status: Option<u16> = .None,
+    pub message: str = "",
+    pub detail: str = "",
+}
+
+pub fn api_error_display(e: ApiError) -> str {
+    if e.detail.is_empty() { e.message.clone() } else { "${e.message}\n${e.detail}" }
+}
+
+pub fn api_error_network(detail: str) -> ApiError {
+    ApiError { status: .None, message: "网络请求失败", detail: "无法连接 api.github.com：${detail}" }
+}
+
+@derive(Copy, Eq)
+pub struct CipherError { pub code: u64 = 1u64 }
+
+pub shareable service Cipher {
+    fn protect(data: [u8]) -> Vec<u8> fails { CipherError };
+    fn unprotect(data: [u8]) -> Vec<u8> fails { CipherError };
+}
+
+// ============================================================================
+// 纯算法公历换算（不依赖时区数据库，秒级精度，供时间格式化与限流重置文案使用）
+// ============================================================================
+
+pub struct CivilTime {
+    pub year: i64 = 1970,
+    pub month: i64 = 1,
+    pub day: i64 = 1,
+    pub hour: i64 = 0,
+    pub minute: i64 = 0,
+    pub second: i64 = 0,
+}
+
+fn floor_div_i64(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0i64 && ((r < 0i64) != (b < 0i64)) { q - 1i64 } else { q }
+}
+
+/// 将 Unix 秒 + 时区偏移（东为正，秒）转换为公历日期时间（Howard Hinnant civil_from_days 算法）。
+pub fn civil_from_unix(unix_secs: i64, offset_secs: i64) -> CivilTime {
+    let local = unix_secs + offset_secs
+    let days = floor_div_i64(local, 86_400i64)
+    let secs_of_day = local - days * 86_400i64
+    let z = days + 719_468i64
+    let era = floor_div_i64(z, 146_097i64)
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    CivilTime {
+        year,
+        month: m,
+        day: d,
+        hour: secs_of_day / 3_600i64,
+        minute: (secs_of_day % 3_600i64) / 60i64,
+        second: secs_of_day % 60i64,
+    }
+}
+
+fn pad2(n: i64) -> str {
+    if n < 10i64 { "0${n}" } else { "${n}" }
+}
+
+pub fn format_ymd_hm(t: CivilTime) -> str {
+    "${t.year}-${pad2(t.month)}-${pad2(t.day)} ${pad2(t.hour)}:${pad2(t.minute)}"
+}
+
+pub fn format_ymd_hms(t: CivilTime) -> str {
+    "${format_ymd_hm(t)}:${pad2(t.second)}"
+}
+
+// ============================================================================
+// 运行时任务事件（对应 gfs-runtime）
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Check,
+    Sync,
+}
+
+@derive(Eq)
+pub enum SyncOutcome {
+    Updated { text: str },
+    Latest,
+    Conflict,
+    Failed { error: ApiError },
+}
+
+pub enum AppEvent {
+    Loaded { session: u64, repos: Vec<RepoRow> },
+    LoadFailed { session: u64, error: ApiError },
+    Status { session: u64, id: u64, status: RepoStatus },
+    Progress { session: u64, phase: Phase, done: u64, total: u64 },
+    CheckFinished { session: u64, total: u64 },
+    SyncResult { session: u64, id: u64, outcome: SyncOutcome },
+    SyncFinished { session: u64 },
+}
+
+pub const SYNC_INTERVAL_MS: u64 = 1100u64

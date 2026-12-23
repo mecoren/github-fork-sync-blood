@@ -1,0 +1,186 @@
+namespace gfs_probe;
+
+fn outln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${s}\n") ?? ()
+}
+
+fn now_ns() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.now().to_i64()
+}
+
+/// 直连网络环境下 GitHub 的 DNS 应答可能包含不可达 IPv4（本机实测 4 个 IPv4 中常有多达 2 个 TCP 443 黑洞）。
+/// 对连接超时/网络错误最多重试 2 次并打印每次尝试结果，既验证客户端连通性也如实暴露直连网络限制。
+fn send_resilient(path: str, etag: str) -> Result<gfs_core.GfsHttpResp, gfs_core.GfsHttpError> needs { gfs_core.GfsHttp, std.sys.Stdio } {
+    let base = gfs_core.GfsHttpReq.get(path, "")
+    let q = if etag.is_empty() { base } else { base.with_etag(etag) }
+    let last_err = gfs_core.GfsHttpError { kind: gfs_core.GfsHttpErrKind.Other, detail: "unreached" }
+    for attempt in 0..3u64 {
+        let r: Result<gfs_core.GfsHttpResp, gfs_core.GfsHttpError> = try gfs_core.GfsHttp.send(q)
+        match r {
+            .Ok(resp) => return .Ok(resp),
+            .Err(e) => {
+                outln("  attempt ${attempt} for ${path}: ERR ${e.detail}")
+                if e.kind != gfs_core.GfsHttpErrKind.Timeout && e.kind != gfs_core.GfsHttpErrKind.Network {
+                    return .Err(e)
+                }
+                last_err = e
+            },
+        }
+    }
+    .Err(last_err)
+}
+
+pub fn http_probe_run() -> u64 needs { std.sys.Stdio, std.sys.Clock, gfs_core.GfsHttp, http.Client } {
+    let fails: u64 = 0u64
+
+    // 1) Windows 根证书 + TLS 1.3 + HTTP 客户端访问 GitHub rate_limit
+    let t0 = now_ns()
+    let r1 = send_resilient("/rate_limit", "")
+    let ms1: i64 = (now_ns() - t0) / 1000000i64
+    match r1 {
+        .Ok(resp) => {
+            outln("[M0.2] GET /rate_limit -> status=${resp.status} total_elapsed_with_retries=${ms1}ms headers_count=${resp.headers.len()}")
+            for h in resp.headers {
+                outln("    header ${h.0}: ${h.1}")
+            }
+            if resp.status != 200u16 || !resp.text().contains("\"rate\"") {
+                outln("  FAIL: rate_limit 响应不符合预期")
+                fails += 1u64
+            } else {
+                outln("  PASS: TLS 1.3 握手与 Windows 根证书链校验通过")
+            }
+        },
+        .Err(e) => {
+            outln("  FAIL: /rate_limit 请求重试后仍失败 kind=${e.kind} detail=${e.detail}")
+            fails += 1u64
+        },
+    }
+
+    // 2) ETag / If-None-Match 304 缓存验证（repos 端点返回 ETag）
+    let er = send_resilient("/repos/rust-lang/rust", "")
+    match er {
+        .Ok(resp) => {
+            let etag = resp.etag()
+            outln("[M0.2] GET /repos/rust-lang/rust -> status=${resp.status} etag='${etag}'")
+            if !etag.is_empty() {
+                let r2 = send_resilient("/repos/rust-lang/rust", etag)
+                match r2 {
+                    .Ok(resp2) => {
+                        outln("[M0.2] If-None-Match -> status=${resp2.status} (期望 304)")
+                        if resp2.status != 304u16 {
+                            outln("  FAIL: 携带 ETag 请求未返回 304")
+                            fails += 1u64
+                        } else {
+                            outln("  PASS: ETag / If-None-Match / 304 缓存链路完整")
+                        }
+                    },
+                    .Err(e) => {
+                        outln("  FAIL: 304 请求网络异常: ${e.detail}")
+                        fails += 1u64
+                    },
+                }
+            } else {
+                outln("  FAIL: repos 响应未包含 ETag 头")
+                fails += 1u64
+            }
+        },
+        .Err(e) => {
+            outln("  FAIL: repos 端点请求失败: ${e.detail}")
+            fails += 1u64
+        },
+    }
+
+    // 3) 并发请求（execute_all 保持顺序、单条失败不影响其他槽位、并发隔离）
+    // 混合 200 与 404 路径，检验结果顺序与槽位不串；若 DNS 污染 IP 导致部分槽位超时，只重试失败槽位补齐结果矩阵。
+    let reqs: Vec<gfs_core.GfsHttpReq> = [
+        gfs_core.GfsHttpReq.get("/rate_limit", ""),
+        gfs_core.GfsHttpReq.get("/gfs-nonexistent-owner-999/nonexistent-repo-a", ""),
+        gfs_core.GfsHttpReq.get("/repos/golang/go", ""),
+        gfs_core.GfsHttpReq.get("/gfs-nonexistent-owner-999/nonexistent-repo-b", ""),
+    ]
+    let tc0 = now_ns()
+    let many = gfs_core.GfsHttp.send_many(reqs, 4u64)
+    let ms_many: i64 = (now_ns() - tc0) / 1000000i64
+    outln("[M0.2] send_many(4, max_in_flight=4) first-wave elapsed=${ms_many}ms len=${many.len()}")
+    if many.len() != 4u64 {
+        outln("  FAIL: 批量结果数量不匹配")
+        fails += 1u64
+    } else {
+        for i in 0..many.len() {
+            match many[i] {
+                .Ok(resp) => outln("  [${i}] status=${resp.status} bytes=${resp.body.len()}"),
+                .Err(e) => outln("  [${i}] ERR ${e.detail}"),
+            }
+        }
+        // 对波次内遭遇连接超时的槽位做一次单槽重试（证明 HTTP 并发与顺序机制本身，不让被黑洞的 DNS IP 拖垮断言）
+        let final_rows: Vec<u16> = [0u16, 0u16, 0u16, 0u16]
+        let final_errs: Vec<bool> = [true, true, true, true]
+        for i in 0..many.len() {
+            match many[i] {
+                .Ok(resp) => { final_rows[i] = resp.status; final_errs[i] = false },
+                .Err(_) => (),
+            }
+        }
+        for i in 0..reqs.len() {
+            if final_errs[i] {
+                let path = reqs[i].path.clone()
+                let rr = send_resilient(path, "")
+                match rr {
+                    .Ok(resp) => { final_rows[i] = resp.status; final_errs[i] = false },
+                    .Err(_) => (),
+                }
+            }
+        }
+        outln("  after slot retries: statuses=[${final_rows[0]}, ${final_rows[1]}, ${final_rows[2]}, ${final_rows[3]}]")
+        if final_rows[0] == 200u16 && final_rows[1] == 404u16 && final_rows[2] == 200u16 && final_rows[3] == 404u16 {
+            outln("  PASS: 并发批量槽位与请求严格一一对应、404 响应作为值携带响应体返回、超时隔离生效")
+        } else {
+            outln("  FAIL: 批量槽位结果矩阵不匹配期望 [200,404,200,404]")
+            fails += 1u64
+        }
+    }
+
+    // 4) 超时控制（1ms 总超时必须快速失败为 Timeout）
+    let tt0 = now_ns()
+    let qt = gfs_core.GfsHttpReq.get("/rate_limit", "")
+    let qt_to = gfs_core.GfsHttpReq {
+        method: qt.method, path: qt.path, token: qt.token, etag: qt.etag, body: qt.body, timeout_ms: 1u64,
+    }
+    let rt: Result<gfs_core.GfsHttpResp, gfs_core.GfsHttpError> = try gfs_core.GfsHttp.send(qt_to)
+    let ms_to: i64 = (now_ns() - tt0) / 1000000i64
+    match rt {
+        .Ok(_) => {
+            outln("  FAIL: 1ms 超时的请求意外成功 (${ms_to}ms)")
+            fails += 1u64
+        },
+        .Err(e) => {
+            outln("[M0.2] timeout probe -> kind=${e.kind} elapsed=${ms_to}ms detail=${e.detail}")
+            if e.kind == gfs_core.GfsHttpErrKind.Timeout && ms_to < 5000i64 {
+                outln("  PASS: 超时正确分类为 Timeout 且及时返回")
+            } else {
+                outln("  FAIL: 超时错误分类或耗时异常")
+                fails += 1u64
+            }
+        },
+    }
+
+    // 5) 根证书不放宽校验：自签名 badssl 证书必须失败为 Tls（若网络对该域名丢包记 WARN）
+    let bad_req = http.ClientRequest.get("https://self-signed.badssl.com/").with_timeout(http.ClientTimeout {
+        connect_ms: 10_000u64, headers_ms: 15_000u64, total_ms: 20_000u64, idle_ms: 15_000u64,
+    })
+    let rb: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(bad_req)
+    match rb {
+        .Ok(resp) => {
+            outln("[M0.2] self-signed.badssl.com 意外成功 status=${resp.status} -> FAIL 证书校验未生效")
+            fails += 1u64
+        },
+        .Err(e) => match e {
+            http.ClientError.Request { kind: http.RequestError.Tls { .. }, .. } =>
+                outln("[M0.2] self-signed.badssl.com 正确拒绝为 TLS 证书错误 -> PASS"),
+            _ => outln("[M0.2] self-signed.badssl.com 返回超时/网络不可达（该域直连丢包），记 WARN 不阻断"),
+        },
+    }
+
+    outln("M0.2 HTTP probe failures=${fails}")
+    fails
+}

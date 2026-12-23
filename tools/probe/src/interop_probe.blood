@@ -1,0 +1,266 @@
+namespace gfs_probe;
+
+pub extern service ProbeMem {
+    priv fn load_library_w(@ptr path: [u16]) -> u64 = "LoadLibraryW";
+    priv fn get_proc_addr(hmod: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    priv fn free_library(hmod: u64) -> i32 = "FreeLibrary";
+    priv fn strlen_ptr(p: u64) -> i32 = "lstrlenA";
+    priv fn mem_copy_from_ptr(@ptr mut dst: [u8], src: u64, n: std.ffi.CSize) = "RtlMoveMemory";
+}
+
+/// 仅在本探针进程内、std.Unsafe 保护下通过函数指针调用参考端 `gfs_ffi.dll` 的 C ABI。
+pub shareable extern service ProbeInd {
+    @indirect priv fn ind_create(fp: u64, cfg: u64) -> u64;
+    @indirect priv fn ind_call(fp: u64, app: u64, method: u64, args: u64) -> u64;
+    @indirect priv fn ind_destroy(fp: u64, app: u64);
+    @indirect priv fn ind_free_str(fp: u64, p: u64);
+}
+
+priv struct GpuiFfiFns {
+    create: u64 = 0u64,
+    call: u64 = 0u64,
+    destroy: u64 = 0u64,
+    free_str: u64 = 0u64,
+}
+
+priv fn iout(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${s}\n") ?? ()
+}
+
+priv fn read_c_str(p: u64) -> str needs { ProbeMem } {
+    if p == 0u64 { return "" }
+    let n = ProbeMem.strlen_ptr(p)
+    if n <= 0i32 { return "" }
+    let len: u64 = n.to_u64()
+    let buf: Vec<u8> = Vec.filled<u8>(len, 0u8)
+    let dst: [u8] = std.buf.slice_mut<u8>(mut buf.items, 0u64, len)
+    ProbeMem.mem_copy_from_ptr(mut dst, p, std.ffi.CSize.from_u64(len))
+    std.text.from_utf8_lossy(dst)
+}
+
+priv fn gpui_call(fns: GpuiFfiFns, app: u64, method: str, args_json: str) -> str needs { ProbeInd, ProbeMem, std.mem.Arena } fails { std.Malformed } {
+    let m_c = std.ffi.CStr.from_str(method)?
+    let a_c = std.ffi.CStr.from_str(args_json)?
+    let ret: u64 = ProbeInd.ind_call(fns.call, app, std.ffi.CStr.as_ptr(m_c), std.ffi.CStr.as_ptr(a_c))
+    if ret == 0u64 { return "{}" }
+    let text = read_c_str(ret)
+    ProbeInd.ind_free_str(fns.free_str, ret)
+    text
+}
+
+priv fn gpui_create_app(fns: GpuiFfiFns, cfg_json: str) -> u64 needs { ProbeInd, ProbeMem, std.mem.Arena } fails { std.Malformed } {
+    let c = std.ffi.CStr.from_str(cfg_json)?
+    ProbeInd.ind_create(fns.create, std.ffi.CStr.as_ptr(c))
+}
+
+priv fn gpui_destroy_app(fns: GpuiFfiFns, app: u64) needs { ProbeInd } {
+    if app != 0u64 { ProbeInd.ind_destroy(fns.destroy, app) }
+}
+
+fn meta_find_token(meta_json: str, id: str) -> Option<(str, str)> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(std.bytes.of_str(meta_json))
+    let data = root.field("data")?
+    let tokens = data.field("tokens")?
+    let it = tokens
+    while true {
+        match it.next_elem()? {
+            .Some(el) => {
+                if el.opt_str("id")?.unwrap_or("") == id {
+                    let name = el.opt_str("name")?.unwrap_or("")
+                    let val = el.opt_str("value")?.unwrap_or("")
+                    return .Some((name, val))
+                }
+            },
+            .None => break,
+        }
+    }
+    .None
+}
+
+fn raw_contains_substr(bytes: [u8], needle: str) -> bool {
+    let nb: [u8] = std.bytes.of_str(needle)
+    if nb.len == 0u64 || bytes.len < nb.len { return false }
+    for i in 0..(bytes.len - nb.len + 1u64) {
+        if bytes[i] == nb[0] {
+            let matched = true
+            for j in 0..nb.len {
+                if bytes[i + j] != nb[j] { matched = false }
+            }
+            if matched { return true }
+        }
+    }
+    false
+}
+
+pub fn interop_probe_run() -> u64 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, gfs_win.WinCrypt, ProbeMem, ProbeInd, std.Unsafe,
+} {
+    provide { std.mem.Arena } {
+        try { interop_body()? } catch {
+            std.sys.IoError { .. } => {
+                iout("[M0.3] 探针 IO 异常中断")
+                1u64
+            },
+            std.Malformed { .. } => {
+                iout("[M0.3] 探针字符串编码异常中断")
+                1u64
+            },
+            gfs_win.DpapiError { code } => {
+                iout("[M0.3] 探针 DPAPI 异常中断 code=${code}")
+                1u64
+            },
+        }
+    }
+}
+
+fn interop_body() -> u64 needs {
+    std.sys.Stdio, std.sys.Fs, std.sys.Env, gfs_win.WinCrypt, ProbeMem, ProbeInd, std.Unsafe, std.mem.Arena,
+} fails { std.sys.IoError, std.Malformed, gfs_win.DpapiError } {
+    let fails: u64 = 0u64
+    let dll_path: str = match std.sys.Env.var("GFS_FFI_DLL") {
+        .Some(p) => p,
+        .None => "C:/Develop/project/00_AI/github-fork-sync/target/release/gfs_ffi.dll",
+    }
+    if !(std.sys.Fs.exists(dll_path) ?? false) {
+        iout("[M0.3] FAIL: 找不到参考端 gfs_ffi.dll: ${dll_path}")
+        return 1u64
+    }
+    let wide: Vec<u16> = std.utf16.utf8_to_utf16(dll_path)
+    wide.push(0u16)
+    let hmod = ProbeMem.load_library_w(wide.view_of())
+    if hmod == 0u64 {
+        iout("[M0.3] FAIL: LoadLibraryW 失败")
+        return 1u64
+    }
+    defer { let _ = ProbeMem.free_library(hmod) }
+
+    let fns = GpuiFfiFns {
+        create: ProbeMem.get_proc_addr(hmod, c"gfs_app_create"),
+        call: ProbeMem.get_proc_addr(hmod, c"gfs_app_call"),
+        destroy: ProbeMem.get_proc_addr(hmod, c"gfs_app_destroy"),
+        free_str: ProbeMem.get_proc_addr(hmod, c"gfs_app_free_string"),
+    }
+    if fns.create == 0u64 || fns.call == 0u64 || fns.destroy == 0u64 || fns.free_str == 0u64 {
+        iout("[M0.3] FAIL: GetProcAddress 未取全导出符号")
+        return 1u64
+    }
+
+    // ---- A: Blood 写 -> GPUI VaultStore 读 ----
+    let td_a = std.r#test.TempDir.with_prefix("gfs-m03-a")?
+    defer std.r#test.TempDir.close_quiet(move td_a)
+    let dir_a = std.r#test.TempDir.path(td_a)
+    let vault_a = "${dir_a}/tokens.dat"
+    let settings_a = "${dir_a}/settings.json"
+    let logs_a = "${dir_a}/logs"
+    let secret_a = "ghp_BloodWrittenSecret123456789"
+    let vault_json = "{\"active_id\":\"tok-blood-1\",\"tokens\":[{\"id\":\"tok-blood-1\",\"name\":\"blood-to-gpui\",\"value\":\"${secret_a}\"}]}"
+    let sealed_a = gfs_win.dpapi_protect(std.bytes.of_str(vault_json))?
+    std.sys.Fs.write(vault_a, sealed_a)?
+
+    let cfg_a = "{\"settings_path\":${std.json.encode(settings_a)},\"vault_path\":${std.json.encode(vault_a)},\"log_dir\":${std.json.encode(logs_a)},\"page\":\"tokens\",\"fixture\":true}"
+    let app_a = gpui_create_app(fns, cfg_a)?
+    if app_a == 0u64 {
+        iout("[M0.3] FAIL: GPUI 端无法创建实例读取 Blood 写的 tokens.dat")
+        fails += 1u64
+    } else {
+        let _ = gpui_call(fns, app_a, "toggle_reveal_token", "{\"id\":\"tok-blood-1\"}")?
+        let meta_a = gpui_call(fns, app_a, "meta", "{}")?
+        let found: Option<(str, str)> = try { meta_find_token(meta_a, "tok-blood-1")? } catch { std.json.Bad { .. } => .None }
+        match found {
+            .Some(pair) => {
+                if pair.0 == "blood-to-gpui" && pair.1 == secret_a {
+                    iout("[M0.3] PASS: GPUI VaultStore 成功解密 Blood 写入的 tokens.dat（name/value 完全一致）")
+                } else {
+                    iout("[M0.3] FAIL: GPUI 读到的 token 内容不符 name=${pair.0} val_len=${pair.1.len()}")
+                    fails += 1u64
+                }
+            },
+            .None => {
+                iout("[M0.3] FAIL: GPUI 未读出 Blood 写入的 token；meta=${meta_a}")
+                fails += 1u64
+            },
+        }
+        gpui_destroy_app(fns, app_a)
+    }
+
+
+    // ---- B: GPUI VaultStore 写 -> Blood 读 ----
+    let td_b = std.r#test.TempDir.with_prefix("gfs-m03-b")?
+    defer std.r#test.TempDir.close_quiet(move td_b)
+    let dir_b = std.r#test.TempDir.path(td_b)
+    let vault_b = "${dir_b}/tokens.dat"
+    let settings_b = "${dir_b}/settings.json"
+    let logs_b = "${dir_b}/logs"
+    let secret_b = "ghp_GpuiWrittenSecret987654321"
+    let cfg_b = "{\"settings_path\":${std.json.encode(settings_b)},\"vault_path\":${std.json.encode(vault_b)},\"log_dir\":${std.json.encode(logs_b)},\"page\":\"tokens\",\"fixture\":false}"
+    let app_b = gpui_create_app(fns, cfg_b)?
+    if app_b == 0u64 {
+        iout("[M0.3] FAIL: GPUI 端无法创建实例生成 tokens.dat")
+        fails += 1u64
+    } else {
+        let res_save = gpui_call(fns, app_b, "save_token", "{\"name\":\"gpui-to-blood\",\"value\":\"${secret_b}\"}")?
+        iout("[M0.3] GPUI save_token 返回: ${res_save}")
+        gpui_destroy_app(fns, app_b)
+    }
+    if !(std.sys.Fs.exists(vault_b) ?? false) {
+        iout("[M0.3] FAIL: GPUI 未生成 tokens.dat")
+        fails += 1u64
+    } else {
+        let disk_b = std.sys.Fs.read(vault_b)?
+        if raw_contains_substr(disk_b.view_of(), secret_b) || raw_contains_substr(disk_b.view_of(), "gpui-to-blood") {
+            iout("[M0.3] FAIL: tokens.dat 磁盘文件出现明文 Token 或名称！")
+            fails += 1u64
+        } else {
+            let opened: Result<Vec<u8>, gfs_win.DpapiError> = try gfs_win.dpapi_unprotect(disk_b)
+            match opened {
+                .Ok(plain_bytes) => {
+                    let parsed: Result<Option<ParsedVaultToken>, std.json.Bad> = try parse_first_vault_token(plain_bytes.view_of())
+                    match parsed {
+                        .Ok(opt_t) => match opt_t {
+                            .Some(trip) => {
+                                if trip.active.len() > 0u64 && trip.name == "gpui-to-blood" && trip.value == secret_b {
+                                    iout("[M0.3] PASS: Blood 成功解密 GPUI 生成的 tokens.dat，字段一致，磁盘零明文")
+                                } else {
+                                    iout("[M0.3] FAIL: Blood 解密出的字段不匹配 active=${trip.active} name=${trip.name}")
+                                    fails += 1u64
+                                }
+                            },
+                            .None => {
+                                iout("[M0.3] FAIL: tokens 数组为空或字段缺失")
+                                fails += 1u64
+                            },
+                        },
+                        .Err(_) => {
+                            iout("[M0.3] FAIL: Blood 解密后的 JSON 解析失败")
+                            fails += 1u64
+                        },
+                    }
+                },
+                .Err(e) => {
+                    iout("[M0.3] FAIL: Blood DPAPI 解密 GPUI tokens.dat 失败 code=${e.code}")
+                    fails += 1u64
+                },
+            }
+        }
+    }
+
+    iout("M0.3 interop failures=${fails}")
+    fails
+}
+
+priv struct ParsedVaultToken {
+    active: str,
+    name: str,
+    value: str,
+}
+
+fn parse_first_vault_token(bytes: [u8]) -> Option<ParsedVaultToken> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(bytes)
+    let active = root.opt_str("active_id")?.unwrap_or("")
+    let t0 = root.field("tokens")?.index(0)?
+    .Some(ParsedVaultToken {
+        active,
+        name: t0.field("name")?.as_str()?,
+        value: t0.field("value")?.as_str()?,
+    })
+}

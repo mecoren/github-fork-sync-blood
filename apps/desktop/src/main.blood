@@ -1,0 +1,267 @@
+namespace gfs_desktop;
+
+// ============================================================================
+// 桌面入口：加载配置、启动 worker、运行 ui.app.Runner 主循环
+// ============================================================================
+
+pub fn app_shell(s: AppState, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    let origin: Option<ui.app.Point> = if s.has_origin {
+        .Some(ui.app.Point { x: s.start_x, y: s.start_y })
+    } else {
+        .None
+    }
+    sh.window_with(ui.app.MAIN, "GitHub Fork 同步", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size { w: s.normal_w, h: s.normal_h },
+            initial_origin: origin,
+            min: .Some(ui.app.Size { w: 980.0, h: 640.0 }),
+            toolbar: .None,
+            close: .Close,
+        },
+        theme: if s.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light },
+        motion: if s.reduce_motion { ui.MotionPref.Reduced } else { ui.MotionPref.Full },
+    })
+    sh.on_change(|info: ui.WindowInfo| -> Msg {
+        Msg.WindowInfo { w: info.w, h: info.h, focused: info.focused }
+    })
+    sh.on_quit(Msg.Quit)
+    sh.every("pump", std.time.millis(30), Msg.Pump)
+}
+
+fn worker_loop(
+    jobs: std.sync.Channel<RtJob>,
+    events: std.sync.Channel<gfs_core.AppEvent>,
+    gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop: std.tasks.CancelToken,
+) needs { std.sys.Clock, std.tasks.Tasks, gfs_core.GfsHttp } {
+    while !stop.is_cancelled() {
+        match jobs.recv_timeout(50_000_000u64) {
+            .Ok(job) => {
+                runtime_run_job(job, gen, events)
+            },
+            .Err(e) => match e {
+                .Closed => break,
+                .Timeout => (),
+            },
+        }
+    }
+}
+
+fn sync_chrome(mut st: AppState, mut r: ui.app.Runner<ui.app.Main, Msg>) needs {
+    GfsPlatform, ui.WindowHost, std.sys.Fs, std.sys.Clock,
+} {
+    let host = r.window_handle(ui.app.MAIN)
+    if host == 0u64 { return }
+    if host != st.host {
+        st.host = host
+        st.hwnd = GfsPlatform.window_hwnd(host)
+        GfsPlatform.set_custom_chrome(host, true)
+        // 去掉标准边框后窗口外框即客户区：把启动时被 AdjustWindowRect 加上的不可见边框尺寸
+        // 还原为逻辑目标尺寸，避免每次启动窗口变大。
+        let r0 = GfsPlatform.window_rect(host)
+        if r0.w > 100.0 && r0.h > 100.0 {
+            GfsPlatform.set_window_rect(host, r0.x, r0.y, st.normal_w, st.normal_h)
+        }
+        if st.maximized {
+            GfsPlatform.show_maximized(host)
+        }
+    }
+    GfsPlatform.set_chrome_layout(host, st.window_w, 48.0, 46.0)
+    let hits: Vec<f32> = []
+    if st.session.page is .Repos {
+        let sw = gfs_core.clamp_f32(st.window_w * 0.3, 180.0, 480.0)
+        let center_w = st.window_w - 190.0 - 178.0
+        let sx = 190.0 + gfs_core.max_f32(0.0, (center_w - sw) * 0.5)
+        hits.push(sx)
+        hits.push(8.0)
+        hits.push(sw)
+        hits.push(32.0)
+    }
+    let theme_x = st.window_w - 178.0
+    hits.push(theme_x)
+    hits.push(0.0)
+    hits.push(40.0)
+    hits.push(48.0)
+    GfsPlatform.set_chrome_hits(host, hits.view_of())
+
+    let maximized = GfsPlatform.is_maximized(host)
+    st.maximized = maximized
+    if !maximized {
+        let rect = GfsPlatform.window_rect(host)
+        if rect.w > 100.0 && rect.h > 100.0 {
+            st.normal_x = rect.x
+            st.normal_y = rect.y
+            st.normal_w = rect.w
+            st.normal_h = rect.h
+        }
+        let bounds = gfs_core.SavedWindow {
+            x: st.normal_x,
+            y: st.normal_y,
+            width: st.normal_w,
+            height: st.normal_h,
+            maximized: false,
+        }
+        let changed: bool = match st.session.settings.value.window {
+            .Some(w) => (w.x - bounds.x).abs() > 0.5 || (w.y - bounds.y).abs() > 0.5
+                || (w.width - bounds.width).abs() > 0.5 || (w.height - bounds.height).abs() > 0.5
+                || w.maximized,
+            .None => true,
+        }
+        if changed {
+            let e = st.session.set_window_bounds(bounds)
+            st.apply_effects(e)
+            st.session.save_settings()
+        }
+    } else {
+        let bounds = gfs_core.SavedWindow {
+            x: st.normal_x,
+            y: st.normal_y,
+            width: st.normal_w,
+            height: st.normal_h,
+            maximized: true,
+        }
+        let changed: bool = match st.session.settings.value.window {
+            .Some(w) => !w.maximized,
+            .None => true,
+        }
+        if changed {
+            let e = st.session.set_window_bounds(bounds)
+            st.apply_effects(e)
+            st.session.save_settings()
+        }
+    }
+}
+
+fn app_run() -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, gfs_core.Cipher, GfsPlatform, ui.WindowHost,
+    std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots,
+    http.HostLookup, http.Client, http.ClientReactorCtrl,
+} {
+    let cli = gfs_core.Cli.parse()
+    let (settings_store, settings_warn) = gfs_core.settings_store_load()
+    let vault_store = gfs_core.vault_store_new()
+    let (vault, vault_warn) = gfs_core.vault_store_load(vault_store)
+    let warning: Option<str> = combine_warnings(settings_warn, vault_warn)
+    let (session, init_effects) = gfs_core.Session.new(cli, settings_store, vault, vault_store, warning)
+    let extra_effects: Vec<gfs_core.Effect> = []
+    if cli.fixture {
+        let e = session.install_fixture()
+        extra_effects.append_cloned(e)
+    }
+
+    let system_light = GfsPlatform.system_light()
+    let reduce_motion = GfsPlatform.reduce_motion()
+    let browsers = GfsPlatform.browsers()
+    let st = app_state_new(session, system_light, reduce_motion, browsers)
+    match cli.theme {
+        .Some(t) => {
+            st.cli_theme = .Some(t.clone())
+            st.dark = theme_pref_is_dark(t, system_light)
+        },
+        .None => (),
+    }
+    let alleff: Vec<gfs_core.Effect> = []
+    alleff.append_cloned(init_effects)
+    alleff.append_cloned(extra_effects)
+    st.apply_effects(alleff)
+
+    let jobs = std.sync.Channel.new<RtJob>(64u64)
+    let events = std.sync.Channel.new<gfs_core.AppEvent>(2048u64)
+    let stop_src = std.tasks.CancelSource.new()
+    let gen = std.sync.Shared.new_atomic<u64>(0u64)
+
+    let exit_code: u8 = scope {
+        let stop_tok = stop_src.token()
+        let worker = fork {
+            provide {
+                std.sys.SystemFs,
+                std.sys.Net.Live,
+                std.sys.Dns.Live,
+                std.sys.Clock.Live,
+                std.sys.Poll.Live,
+                std.sys.Random.Live,
+                std.sys.TlsRoots.Live,
+                http.DnsLookup,
+                http.Client.Reactor(http.ClientReactorConfig.default()),
+            } {
+                provide { GfsHttpLive } {
+                    worker_loop(jobs, events, gen, stop_tok)
+                }
+            }
+        }
+
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        r.set_idle_wait_ms(16u64)
+        app_prepare(mut st)
+        let alive: bool = true
+        while alive {
+            let next_alive = r.next(
+                mut st,
+                app_shell,
+                app_draw,
+                |mut s: AppState, move m: Msg, mut cmds: ui.Cmds<Msg>| -> () {
+                    app_update(mut s, move m, mut cmds)
+                },
+            )
+            if !next_alive { break }
+            let batch: Vec<gfs_core.AppEvent> = []
+            let n = std.sync.Channel.drain(events, mut batch)
+            if n > 0u64 {
+                st.apply_events(batch)
+                r.invalidate(ui.app.MAIN)
+            }
+            if st.pending_jobs.len() > 0u64 {
+                let batch_jobs = st.pending_jobs.clone()
+                st.pending_jobs.clear()
+                for j in move batch_jobs {
+                    let sess = RtJob.session(j)
+                    let _ = std.sync.Shared.with(gen, |a: std.sync.Atomic<u64>| -> () {
+                        a.store(sess, std.sync.Ordering.Release)
+                    })
+                    let _ = jobs.send(j)
+                }
+            }
+            sync_chrome(mut st, mut r)
+        }
+        st.session.save_settings()
+        r.close()
+        stop_src.cancel()
+        let _ = std.tasks.Task.join_ok(move worker)
+        0u8
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move events)
+    std.sync.Shared.release_atomic(move gen)
+    stop_src.close()
+    exit_code
+}
+
+fn combine_warnings(a: Option<str>, b: Option<str>) -> Option<str> {
+    match a.clone() {
+        .Some(x) => match b.clone() {
+            .Some(y) => .Some("${x}\n${y}"),
+            .None => .Some(x.clone()),
+        },
+        .None => match b.clone() {
+            .Some(y) => .Some(y.clone()),
+            .None => .None,
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        gfs_win.WinDesktop,
+        gfs_win.WinCrypt,
+        gfs_win.DpapiCipher,
+        ui.WindowHost,
+        ui.ChromeHost,
+        http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig.default()),
+        PlatformLive,
+    } {
+        app_run()
+    }
+}

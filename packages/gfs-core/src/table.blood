@@ -1,0 +1,405 @@
+namespace gfs_core;
+
+// ============================================================================
+// 仓库表格几何、单元格文案与排序/详情文本（对应参考端 gfs-session::table）
+// ============================================================================
+
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+pub fn min_f32(a: f32, b: f32) -> f32 {
+    if a < b { a } else { b }
+}
+
+pub fn max_f32(a: f32, b: f32) -> f32 {
+    if a > b { a } else { b }
+}
+
+pub fn nav_width(expanded: bool) -> f32 {
+    if expanded { 184.0 } else { 48.0 }
+}
+
+/// 未手动设置宽度时每列的默认宽度。
+pub fn default_width(key: str) -> f32 {
+    if key == "name" { 280.0 }
+    else if key == "status" { 130.0 }
+    else if key == "updated" { 110.0 }
+    else if key == "description" { 240.0 }
+    else if key == "homepage" { 110.0 }
+    else { 100.0 }
+}
+
+pub fn min_width(key: str) -> f32 {
+    if key == "name" { 180.0 }
+    else if key == "status" { 90.0 }
+    else if key == "updated" { 86.0 }
+    else if key == "description" { 120.0 }
+    else if key == "homepage" { 70.0 }
+    else { 60.0 }
+}
+
+pub fn max_width(key: str) -> f32 {
+    if key == "name" { 900.0 }
+    else if key == "status" { 320.0 }
+    else if key == "updated" { 240.0 }
+    else if key == "description" { 800.0 }
+    else if key == "homepage" { 360.0 }
+    else { 900.0 }
+}
+
+pub fn column_label(key: str) -> str {
+    if key == "name" { "名称" }
+    else if key == "status" { "状态" }
+    else if key == "updated" { "最新提交" }
+    else if key == "description" { "描述" }
+    else if key == "homepage" { "主页" }
+    else { "" }
+}
+
+/// 表头提示的列说明。
+pub fn column_description(key: str) -> str {
+    if key == "name" { "仓库名称；次级文字显示所属用户。" }
+    else if key == "status" { "仓库与上游最新提交的比较结果。" }
+    else if key == "updated" { "仓库默认分支最新一次提交的时间；无法获取时显示 —。" }
+    else if key == "description" { "仓库简介；未填写时显示 —。" }
+    else if key == "homepage" { "仓库的主页地址；未设置时显示 —。" }
+    else { "" }
+}
+
+pub fn sort_key_for(key: str) -> Option<SortKey> {
+    if key == "name" { .Some(.Name) }
+    else if key == "status" { .Some(.Status) }
+    else if key == "updated" { .Some(.Updated) }
+    else if key == "description" { .Some(.Description) }
+    else if key == "homepage" { .Some(.Homepage) }
+    else { .None }
+}
+
+pub fn layout_is_hidden(layout: TableLayout, key: str) -> bool {
+    for h in layout.hidden {
+        if h == key { return true }
+    }
+    false
+}
+
+pub fn layout_width(layout: TableLayout, key: str) -> Option<f32> {
+    for w in layout.widths {
+        if w.0 == key { return .Some(w.1) }
+    }
+    .None
+}
+
+/// 表格一行会显示的全部文本（数据安装时一次生成）。
+pub struct RowCells {
+    pub id: u64 = 0u64,
+    pub row_id: str = "",
+    pub checkbox_id: str = "",
+    pub homepage_id: Option<str> = .None,
+    pub fork: bool = false,
+    pub name: str = "",
+    pub owner: str = "",
+    pub description: Option<str> = .None,
+    pub status_text: str = "",
+    pub status_kind: StatusKind = .Unknown,
+    pub updated: str = "",
+    /// (显示文本, 链接)
+    pub homepage: Option<(str, str)> = .None,
+}
+
+pub struct TableData {
+    pub cells: Vec<RowCells> = [],
+    pub name_summary: str = "",
+    pub behind_summary: str = "",
+    pub updated_summary: str = "",
+}
+
+pub fn TableData.is_empty(t: TableData) -> bool {
+    t.cells.len() == 0u64
+}
+
+pub fn TableData.len(t: TableData) -> u64 {
+    t.cells.len()
+}
+
+pub fn table_data_empty() -> TableData {
+    TableData {
+        cells: [],
+        name_summary: "0 个仓库",
+        behind_summary: "0 落后",
+        updated_summary: "—",
+    }
+}
+
+pub fn table_data_new(rows: [RepoRow], view: [u64], statuses: std.Map<u64, RepoStatus>, now: i64) -> TableData {
+    let cells: Vec<RowCells> = []
+    let behind: u64 = 0u64
+    let has_newest: bool = false
+    let newest: i64 = 0i64
+    for vi in 0..view.len {
+        let idx = view[vi]
+        if idx >= rows.len { continue }
+        let row = rows[idx]
+        let st_opt: Option<RepoStatus> = statuses.lookup(row.id)
+        let kind: StatusKind = match st_opt {
+            .Some(st) => st.kind,
+            .None => .Unknown,
+        }
+        if kind is .Behind { behind += 1u64 }
+        match row.latest_commit_at {
+            .Some(t) => {
+                if !has_newest || t > newest {
+                    newest = t
+                    has_newest = true
+                }
+            },
+            .None => (),
+        }
+        let status_text: str = match st_opt {
+            .Some(st) => st.text.clone(),
+            .None => "未检查",
+        }
+        let updated: str = match row.latest_commit_at {
+            .Some(t) => relative_time(t, now),
+            .None => "—",
+        }
+        let homepage: Option<(str, str)> = match row.homepage {
+            .Some(hp) => {
+                let label: str = match homepage_label(hp) {
+                    .Some(l) => l,
+                    .None => hp.clone(),
+                }
+                .Some((label, hp.clone()))
+            },
+            .None => .None,
+        }
+        let homepage_id: Option<str> = match homepage {
+            .Some(_) => .Some("homepage-${row.id}"),
+            .None => .None,
+        }
+        let description: Option<str> = if row.description.is_empty() { .None } else { .Some(row.description.clone()) }
+        cells.push(RowCells {
+            id: row.id,
+            row_id: "repo-row-${row.id}",
+            checkbox_id: "sync-box-${row.id}",
+            homepage_id,
+            fork: row.fork,
+            name: row.name.clone(),
+            owner: row.owner.clone(),
+            description,
+            status_text,
+            status_kind: kind,
+            updated,
+            homepage,
+        })
+    }
+    let updated_summary: str = if has_newest { relative_time(newest, now) } else { "—" }
+    TableData {
+        cells,
+        name_summary: "${view.len} 个仓库",
+        behind_summary: "${behind} 落后",
+        updated_summary,
+    }
+}
+
+/// 选择列之外、当前实际显示的列键（name 恒第一）。
+pub fn visible_keys(layout: TableLayout) -> Vec<str> {
+    let keys: Vec<str> = []
+    keys.push("name")
+    let order = layout.order.clone()
+    for key in order {
+        if key != "name" && !layout_is_hidden(layout, key) {
+            keys.push(key.clone())
+        }
+    }
+    keys
+}
+
+/// 把可见列的当前顺序写回完整列顺序；隐藏列保留原来的相对位置。
+pub fn reordered_order(layout: TableLayout, visible_movable: [str]) -> Vec<str> {
+    let order: Vec<str> = []
+    order.push("name")
+    let vi: u64 = 0u64
+    let src_order = layout.order.clone()
+    for key in src_order {
+        if key == "name" { continue }
+        if layout_is_hidden(layout, key) {
+            order.push(key.clone())
+        } else if vi < visible_movable.len {
+            order.push(visible_movable[vi].clone())
+            vi += 1u64
+        } else {
+            order.push(key.clone())
+        }
+    }
+    order
+}
+
+/// 右键按下所在列的文字，供“复制当前列”使用。
+pub fn cell_text(row: RepoRow, key: str, now: i64, status: Option<RepoStatus>) -> Option<(str, str)> {
+    if key == "name" { return .Some(("名称", row.full_name.clone())) }
+    if key == "status" {
+        let text: str = match status {
+            .Some(st) => st.text.clone(),
+            .None => "未检查",
+        }
+        return .Some(("状态", text))
+    }
+    if key == "updated" {
+        let text: str = match row.latest_commit_at {
+            .Some(t) => relative_time(t, now),
+            .None => "—",
+        }
+        return .Some(("最新提交", text))
+    }
+    if key == "description" { return .Some(("描述", row.description.clone())) }
+    if key == "homepage" {
+        return match row.homepage {
+            .Some(hp) => .Some(("主页", hp.clone())),
+            .None => .None,
+        }
+    }
+    .None
+}
+
+/// 行菜单“复制全部信息”的文本。
+pub fn repo_details_text(row: RepoRow, status: Option<RepoStatus>) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("完整名称：${row.full_name}\n")
+    b.push_str("所属用户：${row.owner}\n")
+    b.push_str("默认分支：${row.default_branch}\n")
+    b.push_str("上游仓库：")
+    match row.parent_full_name {
+        .Some(p) => b.push_str("${p}\n"),
+        .None => b.push_str("—\n"),
+    }
+    b.push_str("状态：")
+    match status {
+        .Some(st) => b.push_str("${st.text}\n"),
+        .None => b.push_str("未检查\n"),
+    }
+    b.push_str("最新提交：")
+    match row.latest_commit_at {
+        .Some(t) => b.push_str("${absolute_time(t)}\n"),
+        .None => b.push_str("—\n"),
+    }
+    if !row.description.is_empty() {
+        b.push_str("描述：${row.description}\n")
+    }
+    match row.homepage {
+        .Some(hp) => b.push_str("主页：${hp}\n"),
+        .None => (),
+    }
+    b.push_str("地址：${row.html_url}")
+    std.text.Builder.finish(move b)
+}
+
+/// 详情栏宽度的上下限：不低于 300px，同时给表格至少保留固定列与最小名称列。
+pub fn clamp_details_width(viewport_width: f32, nav_expanded: bool, width: f32) -> f32 {
+    let fixed_columns: f32 = 36.0 + 140.0 + 100.0
+    let room: f32 = viewport_width - nav_width(nav_expanded) - 2.0 * 12.0 - fixed_columns - 200.0
+    let room_floor: f32 = max_f32(room, 280.0)
+    let clamped: f32 = clamp_f32(width, 300.0, 560.0)
+    min_f32(clamped, room_floor)
+}
+
+/// 表格卡片可用的宽度：窗口减去导航、页面内边距与详情栏。
+pub fn table_area_width(viewport_width: f32, nav_expanded: bool, details_shown: bool, details_width: f32) -> f32 {
+    let details: f32 = if details_shown {
+        clamp_details_width(viewport_width, nav_expanded, details_width)
+    } else {
+        0.0
+    }
+    max_f32(viewport_width - nav_width(nav_expanded) - 2.0 * 12.0 - details, 0.0)
+}
+
+/// 名称列在 `table_width` 下的宽度。
+pub fn table_name_width_for(layout: TableLayout, table_width: f32) -> f32 {
+    let stored: Option<f32> = layout_width(layout, "name")
+    let base: f32 = match stored {
+        .Some(w) => w,
+        .None => 280.0,
+    }
+    if !layout.auto_width || stored.is_some() || !layout.full_width {
+        return clamp_f32(base, 180.0, 900.0)
+    }
+    let others: f32 = 36.0 + movable_widths_total(layout)
+    let rest: f32 = max_f32(table_width - others, base)
+    clamp_f32(rest, 180.0, 900.0)
+}
+
+priv fn movable_widths_total(layout: TableLayout) -> f32 {
+    let total: f32 = 0.0
+    let keys = layout.order.clone()
+    for key in keys {
+        if key != "name" && !layout_is_hidden(layout, key) {
+            match layout_width(layout, key) {
+                .Some(w) => total += w,
+                .None => total += default_width(key),
+            }
+        }
+    }
+    total
+}
+
+@derive(Copy, Eq, Show)
+pub enum SegmentStyle {
+    Full,
+    WithoutCounts,
+    Icons,
+}
+
+pub fn segment_style_shows_label(s: SegmentStyle) -> bool {
+    !(s is .Icons)
+}
+
+pub fn segment_style_shows_count(s: SegmentStyle) -> bool {
+    s is .Full
+}
+
+pub fn segment_style_for_width(table_width: f32, font_scale: f32) -> SegmentStyle {
+    let scale: f32 = if font_scale > 0.01 { font_scale } else { 0.01 }
+    if table_width >= 940.0 * scale {
+        .Full
+    } else if table_width >= 700.0 * scale {
+        .WithoutCounts
+    } else {
+        .Icons
+    }
+}
+
+/// 键盘在过滤结果内移动详情行。
+pub fn step_index(current: Option<u64>, len: u64, delta: i64) -> Option<u64> {
+    if len == 0u64 { return .None }
+    let last: i64 = len.to_i64() - 1i64
+    match current {
+        .Some(index) => {
+            if index < len {
+                let target: i64 = index.to_i64() + delta
+                let clamped: i64 = if target < 0i64 { 0i64 } else if target > last { last } else { target }
+                .Some(clamped.to_u64())
+            } else if delta < 0i64 {
+                .Some(last.to_u64())
+            } else {
+                .Some(0u64)
+            }
+        },
+        .None => {
+            if delta < 0i64 { .Some(last.to_u64()) } else { .Some(0u64) }
+        },
+    }
+}
+
+/// 行点击后的详情状态：详情栏展开时再次点击同一行则取消选择并收起。
+pub fn toggled_detail(current: Option<u64>, shown: bool, clicked: u64) -> (Option<u64>, bool) {
+    match current {
+        .Some(c) => {
+            if shown && c == clicked {
+                (.None, false)
+            } else {
+                (.Some(clicked), true)
+            }
+        },
+        .None => (.Some(clicked), true),
+    }
+}

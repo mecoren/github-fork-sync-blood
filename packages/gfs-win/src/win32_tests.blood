@@ -1,0 +1,58 @@
+namespace gfs_win;
+
+test "DpapiCipher service layer round trips through gfs_core.Cipher" {
+    provide { WinCrypt, DpapiCipher } {
+        let msg: Vec<u8> = std.bytes.of_str("token-vault-json-test-123")
+        let sealed = gfs_core.Cipher.protect(msg)?
+        assert sealed.len() > msg.len()
+        assert !(sealed == msg)
+        let opened = gfs_core.Cipher.unprotect(sealed)?
+        assert opened == msg
+    }
+}
+
+test "clipboard unicode text round trips when session is unlocked (skips with note on lock screen)" {
+    provide { WinDesktop, std.sys.SystemStdio } {
+        let sample = "GitHub Fork 同步剪贴板测试 ghp_ascii_123\nline2"
+        with_thread_test_window { hwnd =>
+            let prev = clipboard_get_text_for_window(hwnd)
+            let code = clipboard_set_text_code_for_window(hwnd, sample)
+            if code != 0u64 {
+                // Windows 锁屏（LockApp 前台）时系统对所有进程拒绝 OpenClipboard（ERROR_ACCESS_DENIED=5），非代码缺陷。
+                // 解锁会话后此测试会执行完整写入/读取断言。
+                if (code >> 32u64) == 1u64 && (code & 0xffffffffu64) == 5u64 {
+                    std.sys.Stdio.eprintln("[env-skip] OpenClipboard denied by OS (session locked / LockApp), clipboard roundtrip deferred until unlock")
+                    return
+                }
+            }
+            assert code == 0u64
+            let got = clipboard_get_text_for_window(hwnd)
+            match prev {
+                .Some(p) => { let _ = clipboard_set_text_for_window(hwnd, p) },
+                .None => (),
+            }
+            assert got.is_some()
+            match got {
+                .Some(s) => assert s == sample,
+                .None => assert false,
+            }
+        }
+    }
+}
+
+test "registry theme, animation flag, browsers and command parsing work" {
+    provide { WinDesktop, std.sys.SystemFs, std.sys.SystemEnv } {
+        let _light = apps_use_light_theme()
+        let _rm = reduce_motion_enabled()
+        let browsers = installed_browsers()
+        assert browsers.len() > 0u64
+        for b in browsers {
+            assert !b.name.is_empty()
+            assert b.exe.lower().ends_with(".exe")
+        }
+        assert extract_exe_from_command("\"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe\" --flag") == "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
+        assert extract_exe_from_command("C:\\Program Files\\Mozilla Firefox\\firefox.exe -osint") == "C:\\Program Files\\Mozilla Firefox\\firefox.exe"
+        // 不存在的 exe 路径 ShellExecute 必须返回 false 而不弹窗。
+        assert !shell_open("C:\\definitely_not_existing_gfs_999999\\nonexistent.exe")
+    }
+}

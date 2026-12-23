@@ -1,0 +1,284 @@
+namespace gfs_desktop;
+
+// ============================================================================
+// FakeShell 测试：三页渲染、虚拟表格有界实例化、菜单/对话框/Token/设置
+// ============================================================================
+
+layer AppTestCipher: gfs_core.Cipher {
+    fn protect(data: [u8]) -> Vec<u8> {
+        let out: Vec<u8> = []
+        out.push(0x5Bu8)
+        for i in 0..data.len {
+            out.push(data[i] ^ 0xA5u8)
+        }
+        out
+    }
+    fn unprotect(data: [u8]) -> Vec<u8> fails { gfs_core.CipherError } {
+        if data.len < 1u64 || data[0] != 0x5Bu8 {
+            fail gfs_core.CipherError { code: 1u64 }
+        }
+        let out: Vec<u8> = []
+        for i in 1u64..data.len {
+            out.push(data[i] ^ 0xA5u8)
+        }
+        out
+    }
+}
+
+fn test_draw(s: AppState, mut v: ui.View<Msg>) {
+    app_draw(ui.app.MAIN, s, mut v)
+}
+
+fn fixture_state() -> AppState needs { std.sys.Clock } {
+    let s = gfs_core.Session.for_tests()
+    s.fixture = true
+    let _ = s.install_fixture()
+    let st = app_state_new(s, true, false, [BrowserInfo { name: "Chrome", exe: "C:\\chrome.exe" }])
+    st
+}
+
+test "FakeShell renders repos page with fixture and bounded nodes" {
+    provide { PlatformFake, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, AppTestCipher } {
+        let st = fixture_state()
+        app_prepare(mut st)
+        assert st.list.is_some()
+        let w = ui.Scene.open<Msg>(256u64, 1180.0, 760.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(st, mut shell, ui.OutlineText {}, test_draw)
+        let nodes = w.slab.v.decl.len()
+        assert nodes > 60u64
+        assert nodes < 400u64
+        // 500 行数据只实例化可见行。
+        match st.list {
+            .Some(l) => {
+                let at = l.shown()
+                assert at.count == 416u64
+                assert at.end > at.first
+                assert at.end - at.first <= 20u64
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "FakeShell renders tokens and settings pages" {
+    provide { PlatformFake, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, AppTestCipher } {
+        let st = fixture_state()
+        let cmds = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.Nav(.Tokens), mut cmds)
+        app_prepare(mut st)
+        assert st.session.page is .Tokens
+        let w = ui.Scene.open<Msg>(256u64, 1180.0, 760.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(st, mut shell, ui.OutlineText {}, test_draw)
+        assert w.slab.v.decl.len() > 30u64
+
+        let cmds2 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.Nav(.Settings), mut cmds2)
+        app_prepare(mut st)
+        assert st.session.page is .Settings
+        let w2 = ui.Scene.open<Msg>(256u64, 1180.0, 760.0)
+        let shell2 = ui.FakeShell {}
+        let _ = w2.step_with(st, mut shell2, ui.OutlineText {}, test_draw)
+        assert w2.slab.v.decl.len() > 30u64
+    }
+}
+
+test "FakeShell renders overlays dialogs menus and toast" {
+    provide { PlatformFake, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, AppTestCipher } {
+        let st = fixture_state()
+        let cmds = ui.Cmds.new<Msg>()
+        // 表头菜单
+        app_update(mut st, Msg.HeaderMenu { key: "status".clone(), x: 300.0, y: 200.0 }, mut cmds)
+        assert st.session.table_menu.is_some()
+        app_prepare(mut st)
+        let w = ui.Scene.open<Msg>(512u64, 1180.0, 760.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(st, mut shell, ui.OutlineText {}, test_draw)
+        // 打开子菜单再渲染
+        let cmds2 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.MenuClick { index: 6u64, sub: false }, mut cmds2)
+        match st.session.table_menu {
+            .Some(m) => assert m.open_sub == .Some(6u64),
+            .None => assert false,
+        }
+        let w2 = ui.Scene.open<Msg>(512u64, 1180.0, 760.0)
+        let shell2 = ui.FakeShell {}
+        let _ = w2.step_with(st, mut shell2, ui.OutlineText {}, test_draw)
+        let cmds3 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.MenuClose, mut cmds3)
+        assert st.session.table_menu.is_none()
+
+        // 行右键菜单
+        let cmds4 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.RowMenu { row_ix: 0u64, x: 400.0, y: 300.0, column: .Some("status".clone()) }, mut cmds4)
+        assert st.session.table_menu.is_some()
+        let cmds5 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.MenuClose, mut cmds5)
+
+        // 同步确认对话框
+        let cmds6 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.SyncSelected, mut cmds6)
+        assert st.session.dialog.is_some()
+        let w3 = ui.Scene.open<Msg>(512u64, 1180.0, 760.0)
+        let shell3 = ui.FakeShell {}
+        let _ = w3.step_with(st, mut shell3, ui.OutlineText {}, test_draw)
+        let cmds7 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.DialogClose, mut cmds7)
+        assert st.session.dialog.is_none()
+
+        // 浏览器菜单与 Token 菜单、Toast 渲染
+        let cmds8 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.BrowserMenuOpen, mut cmds8)
+        let cmds9 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.TokenMenuToggle, mut cmds9)
+        let w4 = ui.Scene.open<Msg>(512u64, 1180.0, 760.0)
+        let shell4 = ui.FakeShell {}
+        let _ = w4.step_with(st, mut shell4, ui.OutlineText {}, test_draw)
+        assert w4.slab.v.decl.len() > 60u64
+    }
+}
+
+test "FakeShell 500 row list scrolls with bounded instantiation" {
+    provide { PlatformFake, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, AppTestCipher } {
+        let st = fixture_state()
+        app_prepare(mut st)
+        let moved = st.list_scroll_by(40.0 * 200.0)
+        assert moved
+        app_prepare(mut st)
+        let w = ui.Scene.open<Msg>(256u64, 1180.0, 760.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(st, mut shell, ui.OutlineText {}, test_draw)
+        assert w.slab.v.decl.len() < 420u64
+        match st.list {
+            .Some(l) => {
+                let at = l.shown()
+                assert at.first >= 190u64 && at.first <= 215u64
+                assert at.end - at.first <= 20u64
+            },
+            .None => assert false,
+        }
+    }
+}
+
+test "token form saves edits activates and deletes through update" {
+    provide { PlatformFake, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, AppTestCipher } {
+        let s = gfs_core.Session.for_tests()
+        let bs: Vec<BrowserInfo> = []
+        let st = app_state_new(s, true, false, bs)
+        let cmds = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.TokenNameChanged(" work ".clone()), mut cmds)
+        let cmds2 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.TokenValueChanged("ghp_abcdef123456".clone()), mut cmds2)
+        let cmds3 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.TokenSave, mut cmds3)
+        assert st.session.vault.tokens.len() == 1u64
+        assert st.session.vault.tokens[0].name == "work"
+        assert st.token_name == ""
+        assert st.token_value == ""
+        let id = st.session.vault.tokens[0].id.clone()
+        let cmds4 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.TokenReveal(id.clone()), mut cmds4)
+        assert st.session.revealed_token == .Some(id.clone())
+        let cmds5 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.TokenEdit(id.clone()), mut cmds5)
+        assert st.token_name == "work"
+        assert st.token_value == "ghp_abcdef123456"
+        assert st.session.editing_token == .Some(id.clone())
+        let cmds6 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.TokenDelete(id.clone()), mut cmds6)
+        assert st.session.dialog.is_some()
+        let cmds7 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.DialogConfirm, mut cmds7)
+        assert st.session.vault.tokens.len() == 0u64
+        assert st.session.page is .Tokens
+    }
+}
+
+test "settings update functions persist and theme toggles" {
+    provide { PlatformFake, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, AppTestCipher } {
+        let s = gfs_core.Session.for_tests()
+        let st = app_state_new(s, true, false, [BrowserInfo { name: "Chrome", exe: "C:\\chrome.exe" }])
+        let cmds = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.ThemePick(.Dark), mut cmds)
+        assert st.session.settings.value.theme is .Dark
+        assert st.dark
+        let cmds2 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.ThemeToggle, mut cmds2)
+        assert st.session.settings.value.theme is .Light
+        assert !st.dark
+        let cmds3 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.FontPick(1.25), mut cmds3)
+        assert st.session.settings.value.font_scale == 1.25
+        let cmds4 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.ConcurrencyPick(8u64), mut cmds4)
+        assert st.session.settings.value.concurrency == 8u64
+        let cmds5 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.BrowserPick(.Some("C:\\chrome.exe".clone())), mut cmds5)
+        assert st.session.settings.value.open_browser == .Some("C:\\chrome.exe".clone())
+        let text = std.sys.Fs.read_text(st.session.settings.path) ?? ""
+        assert text.contains("\"theme\": \"light\"")
+        assert text.contains("\"font_scale\": 1.25")
+        assert text.contains("\"concurrency\": 8")
+    }
+}
+
+test "table column resize drag fit hide and reorder update session layout" {
+    provide { PlatformFake, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, AppTestCipher } {
+        let st = fixture_state()
+        app_prepare(mut st)
+        let cmds = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.HeaderResize { key: "status".clone(), kind: .Start, dx: 0.0 }, mut cmds)
+        let cmds2 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.HeaderResize { key: "status".clone(), kind: .Move, dx: 50.0 }, mut cmds2)
+        assert gfs_core.layout_width(st.session.settings.value.repo_table, "status") == .Some(140.0)
+        let cmds3 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.HeaderResize { key: "status".clone(), kind: .End, dx: 50.0 }, mut cmds3)
+        assert gfs_core.layout_width(st.session.settings.value.repo_table, "status") == .Some(140.0)
+        let cmds4 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.HeaderFit("description".clone()), mut cmds4)
+        match gfs_core.layout_width(st.session.settings.value.repo_table, "description") {
+            .Some(w) => assert w > 150.0 && w <= 800.0,
+            .None => assert false,
+        }
+        let before = app_layout_visible_keys(st)
+        assert before[1] == "status"
+        let cmds5 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.HeaderDrag { key: "status".clone(), kind: .Start, dx: 0.0 }, mut cmds5)
+        let cmds6 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.HeaderDrag { key: "status".clone(), kind: .Move, dx: 150.0 }, mut cmds6)
+        let cmds7 = ui.Cmds.new<Msg>()
+        app_update(mut st, Msg.HeaderDrag { key: "status".clone(), kind: .End, dx: 150.0 }, mut cmds7)
+        let after = app_layout_visible_keys(st)
+        assert after[1] == "updated"
+        assert after[2] == "status"
+    }
+}
+
+test "adaptive columns fit viewport and scale minimums with font scale" {
+    provide { PlatformFake, std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Env.Test, AppTestCipher } {
+        let st = fixture_state()
+        app_prepare(mut st)
+        let wide = app_layout_visible_keys(st)
+        assert wide.len() == 5u64
+        assert wide[0] == "name"
+
+        let _ = st.session.set_viewport_width(980.0)
+        let narrow = app_layout_visible_keys(st)
+        assert narrow.len() == 4u64
+        assert !gfs_core.vec_str_contains(narrow.view_of(), "description")
+        assert gfs_core.vec_str_contains(narrow.view_of(), "homepage")
+        let mut_sum: f32 = 0.0
+        for k in narrow { mut_sum = mut_sum + app_column_width(st, k) }
+        assert mut_sum <= st.session.table_width - 36.0 + 0.5
+
+        let _ = st.session.set_viewport_width(1180.0)
+        let _ = st.session.set_font_scale(1.25)
+        let scaled = app_layout_visible_keys(st)
+        assert scaled.len() == 4u64
+        assert !gfs_core.vec_str_contains(scaled.view_of(), "description")
+        let mut_sum2: f32 = 0.0
+        for k in scaled { mut_sum2 = mut_sum2 + app_column_width(st, k) }
+        assert mut_sum2 <= st.session.table_width - 36.0 + 0.5
+    }
+}

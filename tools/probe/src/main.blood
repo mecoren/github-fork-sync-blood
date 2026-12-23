@@ -1,0 +1,40 @@
+namespace gfs_probe;
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let cmd: str = if args.len() > 0u64 { args[0].clone() } else { "all" }
+        let fails: u64 = 0u64
+
+        if cmd == "http" || cmd == "all" {
+            fails += run_http_scoped()
+        }
+        if cmd == "interop" || cmd == "all" {
+            let f = provide { std.Unsafe } { provide { gfs_win.WinCrypt, ProbeMem, ProbeInd } { interop_probe_run() } }
+            fails += f
+        }
+        if cmd == "conc" || cmd == "all" {
+            let f = provide { ui.WindowHost, gfs_win.WinCrypt, http.DnsLookup, http.Client.Reactor(http.ClientReactorConfig.default()) } { conc_probe_run() }
+            fails += f
+        }
+        if cmd == "chrome" || cmd == "all" {
+            fails += provide { ui.WindowHost, ui.ChromeHost, WinAuto } { chrome_probe_run() }
+        }
+
+        std.sys.Stdio.write_out("PROBE TOTAL failures=${fails} cmd=${cmd}\n") ?? ()
+        if fails == 0u64 { return 0u8 }
+        1u8
+    }
+}
+
+fn run_http_scoped() -> u64 needs {
+    std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks,
+} {
+    provide {
+        http.DnsLookup,
+        http.Client.Reactor(http.ClientReactorConfig.default()),
+        gfs_desktop.GfsHttpLive,
+    } {
+        http_probe_run()
+    }
+}

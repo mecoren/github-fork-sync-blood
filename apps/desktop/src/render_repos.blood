@@ -1,0 +1,492 @@
+namespace gfs_desktop;
+
+// ============================================================================
+// 仓库页：页头、指标带、工具栏、虚拟表格、详情栏
+// ============================================================================
+
+fn draw_page_header(title: str, subtitle: str, mut v: ui.View<Msg>, body: |mut ui.View<Msg>| -> ()) {
+    let _ = title
+    let _ = subtitle
+    body(mut v)
+}
+
+pub fn draw_repos_page(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let m = s.session.metrics()
+    let page_st = v.style(ui.Style { pad: ui.Insets.all(12.0), fade_enter: true })
+    v.col("repos-page", ui.Box { w: .Fill, h: .Fill, style: page_st, gap: 0.0 }, |mut v| {
+        // 页头（高度与操作按钮随字号缩放）
+        let header_h: f32 = 58.0 * fs
+        let act_h: f32 = 34.0 * fs
+        let act_reload_w: f32 = 112.0 * fs
+        let act_check_w: f32 = 112.0 * fs
+        let act_sync_w: f32 = 148.0 * fs
+        let h1_st = v.style(st_text(p.ink, fs, 26.0, ui.FACE_BOLD))
+        let sub_st = v.style(st_text(p.ink2, fs, 13.0, ui.FACE_REGULAR))
+        let count_st = v.style(st_text(p.ink3, fs, 14.0, ui.FACE_MEDIUM))
+        v.row("page-header", ui.Box { w: .Fill, h: .Fixed { pt: header_h }, align: .Center, gap: 10.0 }, |mut v| {
+            v.col("titles", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, |mut v| {
+                v.row("title-row", ui.Box { h: .Hug, align: .Center, gap: 8.0 }, |mut v| {
+                    v.text("title", "仓库", h1_st)
+                    v.text("count", "${m.repos}", count_st)
+                })
+                v.text("sub", "批量同步 Fork 到上游默认分支", sub_st)
+            })
+            let sec_st = v.style(st_button(p.surface1, p.hover, p.ink, 8.0, fs, 12.5))
+            let sec_dis_st = v.style(st_button(p.control, p.control, p.ink3, 8.0, fs, 12.5))
+            let pri_st = v.style(st_button(p.action, p.action_hover, p.on_action, 8.0, fs, 12.5))
+            let pri_dis_st = v.style(st_button(p.control, p.control, p.ink3, 8.0, fs, 12.5))
+            let reload_label = if s.session.loading { "⟳ 加载中…" } else { "⟳ 重新加载" }
+            let reload_st = if s.session.loading { sec_dis_st } else { sec_st }
+            v.button_box("reload", reload_label, .Fixed { pt: act_reload_w }, .Fixed { pt: act_h }, reload_st, Msg.Reload)
+            if s.session.loading { v.describe(ui.DISABLED, "reload-repos") }
+            let check_disabled = s.session.loading || s.session.checking || s.session.syncing || s.session.repos.len() == 0u64
+            let check_label = if s.session.checking { "☑ 检查中…" } else { "☑ 检查状态" }
+            let check_st = if check_disabled { sec_dis_st } else { sec_st }
+            v.button_box("check", check_label, .Fixed { pt: act_check_w }, .Fixed { pt: act_h }, check_st, Msg.CheckAll)
+            if check_disabled { v.describe(ui.DISABLED, "check-status") }
+            let sync_disabled = s.session.checking || s.session.syncing || m.selected == 0u64
+            let sync_label = if s.session.syncing { "⑂ 同步中…" } else { "⑂ 同步选中 (${m.selected})" }
+            let sync_st = if sync_disabled { pri_dis_st } else { pri_st }
+            v.button_box("sync", sync_label, .Fixed { pt: act_sync_w }, .Fixed { pt: act_h }, sync_st, Msg.SyncSelected)
+            if sync_disabled { v.describe(ui.DISABLED, "sync-selected") }
+
+            // 指标带
+        })
+        draw_metrics(s, p, fs, view_metrics(m), mut v)
+        draw_toolbar(s, p, fs, mut v)
+        v.row("repo-content", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, |mut v| {
+            let card_style = st_card(p, p.shape.panel_radius)
+            card_style.clip_children = true
+            let card_st = v.style(card_style)
+            v.col("table-card", ui.Box { w: .Fill, h: .Fill, style: card_st, gap: 0.0 }, |mut v| {
+                draw_table_header(s, p, fs, mut v)
+                if s.session.loading {
+                    let empty_st = v.style(st_text(p.ink2, fs, 13.0, ui.FACE_REGULAR))
+                    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                        v.text("empty-text", "正在加载仓库…", empty_st)
+                    })
+                } else if s.session.table_data.len() == 0u64 {
+                    let empty_st = v.style(st_text(p.ink2, fs, 13.0, ui.FACE_REGULAR))
+                    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }, |mut v| {
+                        let msg: str = if s.session.repos.len() == 0u64 { "还没有仓库：选择 Token 后点击“重新加载”" } else { "没有符合筛选条件的仓库" }
+                        v.text("empty-text", msg, empty_st)
+                    })
+                } else {
+                    v.col("table-scroll", ui.Box { w: .Fill, h: .Fill }, |mut v| {
+                        match s.list {
+                            .Some(list) => {
+                                let at = list.shown()
+                                v.list("rows", ui.Box { w: .Fill, h: .Fill }, at, |mut v| {
+                                    for r in at.first..at.end {
+                                        draw_row(s, p, fs, r, mut v)
+                                    }
+                                })
+                            },
+                            .None => (),
+                        }
+                    })
+                    v.on_input { move e =>
+                        match e.kind {
+                            ui.InputKind.Wheel { dx: _, dy, precise: _ } => .Send(Msg.ScrollBy(dy)),
+                            _ => .Pass,
+                        }
+                    }
+                }
+            })
+            if s.session.settings.value.details_shown {
+                draw_details(s, p, fs, mut v)
+            }
+        })
+    })
+}
+
+priv struct MetricsView {
+    pub repos: u64 = 0u64,
+    pub forks: u64 = 0u64,
+    pub behind: u64 = 0u64,
+    pub selected: u64 = 0u64,
+}
+
+fn view_metrics(m: gfs_core.Metrics) -> MetricsView {
+    MetricsView { repos: m.repos, forks: m.forks, behind: m.behind, selected: m.selected }
+}
+
+fn draw_metrics(s: AppState, p: Palette, fs: f32, m: MetricsView, mut v: ui.View<Msg>) {
+    let _ = s
+    let cell_st = v.style(st_card(p, p.shape.control_radius))
+    let val_st = v.style(st_text(p.ink, fs, 24.0, ui.FACE_SEMIBOLD))
+    let lab_st = v.style(st_text(p.ink2, fs, 12.0, ui.FACE_REGULAR))
+    v.row("metrics", ui.Box { w: .Fill, h: .Fixed { pt: 78.0 }, gap: 10.0 }, |mut v| {
+        metric_cell("m-repos", "仓库总数", "${m.repos}", p.ink, cell_st, val_st, lab_st, mut v)
+        metric_cell("m-forks", "Fork 数", "${m.forks}", p.ink, cell_st, val_st, lab_st, mut v)
+        metric_cell("m-behind", "落后上游", "${m.behind}", p.warn, cell_st, val_st, lab_st, mut v)
+        metric_cell("m-selected", "已选同步", "${m.selected}", p.accent_ink, cell_st, val_st, lab_st, mut v)
+    })
+}
+
+fn metric_cell(key: str, label: str, value: str, color: ui.Color, cell_st: ui.StyleId, val_st: ui.StyleId, lab_st: ui.StyleId, mut v: ui.View<Msg>) {
+    let _ = color
+    v.col(key, ui.Box { w: .Fill, h: .Fill, style: cell_st, pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 10.0 }, gap: 2.0, justify: .Center }, |mut v| {
+        v.text("v", value, val_st)
+        v.text("l", label, lab_st)
+    })
+}
+
+fn draw_toolbar(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    // 工具栏横跨页面宽度：按实际可用宽度决定是否显示计数（比参考端按表格宽度更紧凑的阈值更宽松）。
+    let nav_w: f32 = if s.session.nav_expanded { 184.0 } else { 48.0 }
+    let toolbar_w: f32 = s.window_w - nav_w - 24.0
+    let show_label = true
+    let show_count = toolbar_w >= 940.0 * s.session.settings.value.font_scale
+    let counts = s.session.counts
+    let active_bg = p.control_checked
+    let active_fg = p.accent_ink
+    let idle_bg = p.control
+    let idle_fg = p.ink2
+    let seg_st_idle = v.style(st_button(idle_bg, p.control_hover, idle_fg, p.shape.control_radius, fs, 12.5))
+    let seg_st_active = v.style(st_button(active_bg, p.control_hover, active_fg, p.shape.control_radius, fs, 12.5))
+    let dim_st = v.style(st_text(p.ink2, fs, 12.5, ui.FACE_MEDIUM))
+    v.row("toolbar", ui.Box { w: .Fill, h: .Fixed { pt: 44.0 }, align: .Center, gap: 6.0 }, |mut v| {
+        // Fork / 全部
+        let fork_active = s.session.only_forks
+        let fork_label: str = "Fork"
+        let fork_st = if fork_active { seg_st_active } else { seg_st_idle }
+        v.button_box("seg-fork", fork_label, .Fixed { pt: 64.0 }, .Fixed { pt: 30.0 }, fork_st, Msg.ToggleOnlyForks(true))
+        let all_label: str = "全部"
+        let all_st = if !fork_active { seg_st_active } else { seg_st_idle }
+        v.button_box("seg-all", all_label, .Fixed { pt: 64.0 }, .Fixed { pt: 30.0 }, all_st, Msg.ToggleOnlyForks(false))
+
+        v.spacer("sep", .Fixed { pt: 10.0 }, .Fixed { pt: 0.0 })
+
+        // 状态筛选
+        draw_filter_button(s, p, fs, .All, "全部", counts.all, show_label, show_count, mut v)
+        draw_filter_button(s, p, fs, .Behind, "落后", counts.behind, show_label, show_count, mut v)
+        draw_filter_button(s, p, fs, .Ahead, "领先", counts.ahead, show_label, show_count, mut v)
+        draw_filter_button(s, p, fs, .Latest, "最新", counts.latest, show_label, show_count, mut v)
+        draw_filter_button(s, p, fs, .Problem, "异常", counts.problem, show_label, show_count, mut v)
+
+        v.spacer("grow", .Fill, .Fixed { pt: 0.0 })
+        let det_st = if s.session.settings.value.details_shown { seg_st_active } else { seg_st_idle }
+        v.button_box("details-toggle", "详情", .Fixed { pt: 72.0 }, .Fixed { pt: 30.0 }, det_st, Msg.ToggleDetails)
+        let more_st = v.style(st_button(idle_bg, p.control_hover, idle_fg, p.shape.control_radius, fs, 12.5))
+        v.button_box("more-btn", "更多 ▾", .Fixed { pt: 72.0 }, .Fixed { pt: 30.0 }, more_st, Msg.MoreMenu)
+    })
+    v.spacer("tool-gap", .Fixed { pt: 0.0 }, .Fixed { pt: 8.0 })
+}
+
+fn filter_glyph(f: gfs_core.StatusFilter) -> str {
+    match f {
+        .All => "全",
+        .Behind => "落",
+        .Ahead => "领",
+        .Latest => "新",
+        .Problem => "异",
+    }
+}
+
+fn draw_filter_button(s: AppState, p: Palette, fs: f32, f: gfs_core.StatusFilter, label: str, count: u64, show_label: bool, show_count: bool, mut v: ui.View<Msg>) {
+    let active: bool = match s.session.filter {
+        .All => f is .All,
+        .Behind => f is .Behind,
+        .Ahead => f is .Ahead,
+        .Latest => f is .Latest,
+        .Problem => f is .Problem,
+    }
+    let bg = if active { p.control_checked } else { p.control }
+    let fg = if active { p.accent_ink } else { p.ink2 }
+    let st = v.style(st_button(bg, p.control_hover, fg, p.shape.control_radius, fs, 12.5))
+    let text: str = if show_label { label.clone() } else { filter_glyph(f).clone() }
+    if show_count { text = "${text} ${count}" }
+    let key = "filter-${gfs_core.status_filter_key(f)}"
+    let w: f32 = if show_label && show_count { 86.0 } else if show_label { 62.0 } else { 34.0 }
+    v.button_box(key, text, .Fixed { pt: w }, .Fixed { pt: 30.0 }, st, Msg.Filter(f))
+    if active { v.describe(ui.SELECTED, label) }
+}
+
+fn draw_table_header(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let hdr_st = v.style(ui.Style { bg: .Some(p.surface2) })
+    let cell_st = v.style(ui.Style { bg: .Some(p.surface2), clip_children: true })
+    let head_txt = v.style(st_text(p.ink2, fs, 12.0, ui.FACE_MEDIUM))
+    let rz_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hairline_strong) })
+    let keys = app_layout_visible_keys(s)
+    let total_sel = s.session.all_visible_selected()
+    let any_sel = s.session.selected_visible_count() > 0u64
+    let all_glyph = if total_sel { "☑" } else if any_sel { "▣" } else { "☐" }
+    v.row("table-head", ui.Box { w: .Fill, h: .Fixed { pt: 36.0 }, align: .Center, style: hdr_st }, |mut v| {
+        let cb_st = v.style(st_button(p.surface2, p.hover, p.ink2, 0.0, fs, 14.0))
+        v.button_box("select-all", all_glyph, .Fixed { pt: 36.0 }, .Fixed { pt: 36.0 }, cb_st, Msg.SelectAllVisible)
+        for ki in 0..keys.len() {
+            let key = keys[ki].clone()
+            let w = app_column_width(s, key)
+            let label = gfs_core.column_label(key)
+            let same_sort: bool = match gfs_core.sort_key_for(key) {
+                .Some(k) => match s.session.sort.key {
+                    .Name => k is .Name,
+                    .Status => k is .Status,
+                    .Updated => k is .Updated,
+                    .Description => k is .Description,
+                    .Homepage => k is .Homepage,
+                },
+                .None => false,
+            }
+            let arrow: str = if same_sort { if s.session.sort.descending { " ▼" } else { " ▲" } } else { "" }
+            let text = "${label}${arrow}"
+            v.row_at("hcell", ki, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: 36.0 }, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 }, style: cell_st }, |mut v| {
+                let tw: f32 = if w > 18.0 { w - 18.0 } else { 4.0 }
+                v.text_box("hlabel", text, .Fixed { pt: tw }, .Fixed { pt: 18.0 }, head_txt)
+                v.rect("rz", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fill, style: rz_st })
+                let kk = key.clone()
+                v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                    .Some(Msg.HeaderResize { key: kk.clone(), kind: ev.kind, dx: ev.dx })
+                })
+            })
+            // 整格：左键排序/双击自适应，右键菜单；拖动换位。
+            let k_capture = key.clone()
+            v.on_input { move e =>
+                let ex = e.rect.x + e.x
+                let ey = e.rect.y + e.y
+                match e.kind {
+                    ui.InputKind.Down { button: .Right, .. } => .Send(Msg.HeaderMenu { key: k_capture.clone(), x: ex, y: ey }),
+                    ui.InputKind.Down { button: .Left, clicks } => {
+                        if clicks >= 2u32 {
+                            .Send(Msg.HeaderFit(k_capture.clone()))
+                        } else {
+                            .Send(Msg.HeaderClick(k_capture.clone()))
+                        }
+                    },
+                    _ => .Pass,
+                }
+            }
+            let k_drag = key.clone()
+            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> {
+                .Some(Msg.HeaderDrag { key: k_drag.clone(), kind: ev.kind, dx: ev.dx })
+            })
+        }
+    })
+}
+
+fn sort_hash(key: str) -> u64 {
+    let b: [u8] = std.bytes.of_str(key)
+    let h: u64 = 1469598103934665603u64
+    for i in 0..b.len {
+        h = (h ^ b[i].to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+fn draw_row(s: AppState, p: Palette, fs: f32, r: u64, mut v: ui.View<Msg>) {
+    if r >= s.session.table_data.cells.len() { return }
+    let c = s.session.table_data.cells[r]
+    let selected: bool = match s.session.detail_id {
+        .Some(id) => id == c.id,
+        .None => false,
+    }
+    let sel_bg: ui.Color = if p.mono { p.control_checked } else { color_opacity(p.accent_ink, 0.12) }
+    let row_bg: ui.Color = if selected { sel_bg } else { p.surface1 }
+    let row_style = v.style(st_row(row_bg, p.hover, 0.0))
+    let cell_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), clip_children: true })
+    let txt = v.style(st_text(p.ink, fs, 13.0, ui.FACE_REGULAR))
+    let name_txt = v.style(st_text(p.ink, fs, 13.0, ui.FACE_SEMIBOLD))
+    let dim = v.style(st_text(p.ink3, fs, 11.5, ui.FACE_REGULAR))
+    let cb_st = v.style(st_button(ui.Color.clear(), p.hover, p.ink2, 0.0, fs, 14.0))
+    let accent_st = v.style(ui.Style { bg: .Some(p.accent_ink) })
+    let link_st = v.style(st_button(ui.Color.clear(), p.hover, p.accent_ink, 0.0, fs, 13.0))
+
+    let row_id = c.id
+    v.row_ix(r, ui.Box { w: .Fill, h: .Fixed { pt: 40.0 }, align: .Center, style: row_style }, |mut v| {
+        if selected {
+            v.rect("accent", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: accent_st })
+        } else {
+            v.spacer("accent-off", .Fixed { pt: 3.0 }, .Fixed { pt: 40.0 })
+        }
+        if c.fork {
+            let checked = s.session.is_sync_selected(row_id)
+            let glyph = if checked { "☑" } else { "☐" }
+            v.button_box("cb", glyph, .Fixed { pt: 33.0 }, .Fixed { pt: 40.0 }, cb_st, Msg.ToggleSync(row_id))
+            if checked { v.describe(ui.CHECKED, "同步选择") }
+        } else {
+            v.spacer("cb-off", .Fixed { pt: 33.0 }, .Fixed { pt: 40.0 })
+        }
+        let layout = s.session.settings.value.repo_table
+        let hidden_desc = gfs_core.layout_is_hidden(layout, "description")
+        let _ = hidden_desc
+        // 各列按当前可见顺序绘制。
+        for key in app_layout_visible_keys(s) {
+            let w = app_column_width(s, key)
+            let k = key.clone()
+            if k == "name" {
+                v.col("c-name", ui.Box { w: .Fixed { pt: w }, h: .Fill, justify: .Center, gap: 0.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: cell_st }, |mut v| {
+                    let nw: f32 = if w > 16.0 { w - 12.0 } else { 4.0 }
+                    v.text_box("nm", c.name, .Fixed { pt: nw }, .Fixed { pt: 18.0 }, name_txt)
+                    v.text_box("ow", c.owner, .Fixed { pt: nw }, .Fixed { pt: 14.0 }, dim)
+                })
+            } else if k == "status" {
+                let col = palette_status_color(p, c.status_kind)
+                let st = v.style(st_text(col, fs, 12.5, ui.FACE_MEDIUM))
+                v.row("c-status", ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: cell_st }, |mut v| {
+                    let tw: f32 = if w > 14.0 { w - 14.0 } else { 4.0 }
+                    v.text_box("st", c.status_text, .Fixed { pt: tw }, .Fixed { pt: 18.0 }, st)
+                })
+            } else if k == "updated" {
+                v.row("c-updated", ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: cell_st }, |mut v| {
+                    let tw: f32 = if w > 14.0 { w - 14.0 } else { 4.0 }
+                    v.text_box("up", c.updated, .Fixed { pt: tw }, .Fixed { pt: 18.0 }, dim)
+                })
+            } else if k == "description" {
+                let has_desc: bool = c.description.is_some()
+                let dtext: str = match c.description { .Some(d) => d.clone(), .None => "—" }
+                let st = if has_desc { txt } else { dim }
+                v.row("c-desc", ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: cell_st }, |mut v| {
+                    let tw: f32 = if w > 14.0 { w - 14.0 } else { 4.0 }
+                    v.text_box("ds", dtext, .Fixed { pt: tw }, .Fixed { pt: 18.0 }, st)
+                })
+            } else if k == "homepage" {
+                match c.homepage {
+                    .Some(hp) => {
+                        let label = hp.0.clone()
+                        let url = hp.1.clone()
+                        v.row("c-home", ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: cell_st }, |mut v| {
+                            let bw: f32 = if w > 12.0 { w - 12.0 } else { 4.0 }
+                            v.button_box("hp", label, .Fixed { pt: bw }, .Fixed { pt: 26.0 }, link_st, Msg.HomepageOpen(url))
+                        })
+                    },
+                    .None => {
+                        v.row("c-home", ui.Box { w: .Fixed { pt: w }, h: .Fill, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 4.0, bottom: 0.0 }, style: cell_st }, |mut v| {
+                            v.text("hp-none", "—", dim)
+                        })
+                    },
+                }
+            }
+        }
+    })
+    // 行点击 / 右键菜单 / 键盘导航（行容器上的原始输入处理；避免全局快捷键抢占输入框编辑）。
+    v.on_input { move e =>
+        let ex = e.rect.x + e.x
+        let ey = e.rect.y + e.y
+        let local_x = e.x
+        match e.kind {
+            ui.InputKind.Down { button: .Right, .. } => .Send(Msg.RowMenu {
+                row_ix: r,
+                x: ex,
+                y: ey,
+                column: app_column_at(s, local_x),
+            }),
+            ui.InputKind.Down { button: .Left, .. } => .Send(Msg.RowClick(row_id)),
+            ui.InputKind.Key { key: .Space, .. } => .Send(Msg.DetailSync),
+            ui.InputKind.Key { key: .Up, .. } => .Send(Msg.DetailMove(-1i64)),
+            ui.InputKind.Key { key: .Down, .. } => .Send(Msg.DetailMove(1i64)),
+            ui.InputKind.Key { key: .Home, .. } => .Send(Msg.DetailEdge(false)),
+            ui.InputKind.Key { key: .End, .. } => .Send(Msg.DetailEdge(true)),
+            ui.InputKind.Key { key: .PageUp, .. } => .Send(Msg.DetailMove(-10i64)),
+            ui.InputKind.Key { key: .PageDown, .. } => .Send(Msg.DetailMove(10i64)),
+            ui.InputKind.Key { key: .Char { ch: 47u32 }, .. } => .Send(Msg.FocusSearch),
+            ui.InputKind.Wheel { dx: _, dy, precise: _ } => .Send(Msg.ScrollBy(dy)),
+            _ => .Pass,
+        }
+    }
+}
+
+fn detail_kv(label: str, value: str, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let l_st = v.style(st_text(p.ink3, fs, 11.5, ui.FACE_REGULAR))
+    let v_st = v.style(st_text(p.ink, fs, 13.0, ui.FACE_REGULAR))
+    v.col("kv", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }, |mut v| {
+        v.text("k", label, l_st)
+        v.text("v", value, v_st)
+    })
+}
+
+fn draw_details(s: AppState, p: Palette, fs: f32, mut v: ui.View<Msg>) {
+    let dw = s.session.clamp_details_width(s.session.settings.value.details_width)
+    let handle_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(p.hairline_strong) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface1)
+        border_w: 1.0
+        border: .Some(p.hairline)
+        radius: p.shape.panel_radius
+        pad: ui.Insets.all(14.0)
+    })
+    v.row("details-wrap", ui.Box { w: .Fixed { pt: dw + 4.0 }, h: .Fill, gap: 0.0 }, |mut v| {
+        v.rect("details-handle", ui.Box { w: .Fixed { pt: 4.0 }, h: .Fill, style: handle_st })
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { .Some(Msg.DetailsDrag { kind: ev.kind, x: ev.x }) })
+        v.on_input { move e =>
+            match e.kind {
+                ui.InputKind.Down { button: .Left, clicks } => {
+                    if clicks >= 2u32 { .Send(Msg.DetailsReset) } else { .Pass }
+                },
+                _ => .Pass,
+            }
+        }
+        v.scroll("details", ui.Box { w: .Fill, h: .Fill, style: card_st, gap: 10.0 }, |mut v| {
+            let row_opt = s.session.detail_repo()
+            match row_opt {
+                .None => {
+                    let dim = v.style(st_text(p.ink2, fs, 13.0, ui.FACE_REGULAR))
+                    v.col("d-empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }, |mut v| {
+                        v.text("de", "选择一行查看详情", dim)
+                    })
+                },
+                .Some(row) => {
+                    let title_st = v.style(st_text(p.ink, fs, 16.0, ui.FACE_SEMIBOLD))
+                    let dim = v.style(st_text(p.ink3, fs, 12.0, ui.FACE_REGULAR))
+                    v.text("d-name", row.full_name, title_st)
+                    let st_opt = s.session.status_of(row.id)
+                    let (status_text, status_kind): (str, gfs_core.StatusKind) = match st_opt {
+                        .Some(st) => (st.text.clone(), st.kind),
+                        .None => ("未检查", .Unknown),
+                    }
+                    let st_st = v.style(st_text(palette_status_color(p, status_kind), fs, 13.0, ui.FACE_MEDIUM))
+                    v.text("d-status", status_text, st_st)
+                    match st_opt {
+                        .Some(st) => match st.detail {
+                            .Some(d) => {
+                                if !d.is_empty() {
+                                    let detail_st = v.style(st_text(p.urgent, fs, 12.0, ui.FACE_REGULAR))
+                                    v.text("d-status-detail", d, detail_st)
+                                }
+                            },
+                            .None => (),
+                        },
+                        .None => (),
+                    }
+                    detail_kv("所属用户", row.owner, p, fs, mut v)
+                    detail_kv("默认分支", row.default_branch, p, fs, mut v)
+                    let parent: str = match row.parent_full_name { .Some(pn) => pn.clone(), .None => "—" }
+                    detail_kv("上游仓库", parent, p, fs, mut v)
+                    let commit_text: str = match row.latest_commit_at {
+                        .Some(t) => gfs_core.absolute_time(t),
+                        .None => "—",
+                    }
+                    detail_kv("最新提交", commit_text, p, fs, mut v)
+                    let desc: str = if row.description.is_empty() { "—" } else { row.description.clone() }
+                    detail_kv("描述", desc, p, fs, mut v)
+                    let link_st = v.style(st_button(p.control, p.control_hover, p.accent_ink, 6.0, fs, 12.5))
+                    match row.homepage.clone() {
+                        .Some(home_url) => {
+                            let label: str = match gfs_core.homepage_label(home_url) {
+                                .Some(l) => l,
+                                .None => home_url.clone(),
+                            }
+                            v.button_box("d-home", "主页：${label}", .Fill, .Fixed { pt: 28.0 }, link_st, Msg.DetailOpen(home_url))
+                        },
+                        .None => (),
+                    }
+                    let html = row.html_url.clone()
+                    v.button_box("d-url", "在浏览器中打开仓库", .Fill, .Fixed { pt: 28.0 }, link_st, Msg.DetailOpen(html))
+
+                    let sec_st = v.style(st_button(p.control, p.control_hover, p.ink, 7.0, fs, 12.5))
+                    v.row("d-actions", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, |mut v| {
+                        v.button_box("d-copy-name", "复制名称", .Fill, .Fixed { pt: 30.0 }, sec_st, Msg.DetailCopy(false))
+                        v.button_box("d-copy-all", "复制详情", .Fill, .Fixed { pt: 30.0 }, sec_st, Msg.DetailCopy(true))
+                    })
+                    let sync_checked = s.session.is_sync_selected(row.id)
+                    let sync_label: str = if sync_checked { "✓ 已加入同步选择" } else { "加入同步选择" }
+                    let sync_bg: ui.Color = if sync_checked { p.control_checked } else { p.control }
+                    let sync_fg: ui.Color = if sync_checked { p.accent_ink } else { p.ink }
+                    let sync_st = v.style(st_button(sync_bg, p.control_hover, sync_fg, 7.0, fs, 12.5))
+                    v.button_box("d-sync", sync_label, .Fill, .Fixed { pt: 30.0 }, sync_st, Msg.DetailSync)
+                    v.spacer("d-grow", .Fixed { pt: 0.0 }, .Fill)
+                },
+            }
+        })
+    })
+}

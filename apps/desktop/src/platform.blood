@@ -1,0 +1,182 @@
+namespace gfs_desktop;
+
+// ============================================================================
+// 平台能力抽象（UI 线程）：剪贴板、外部浏览器、系统主题、窗口几何与自绘标题栏。
+// Live 层接 gfs-win / ui.ChromeHost；FakeShell 测试注入内存假实现。
+// ============================================================================
+
+pub struct BrowserInfo {
+    pub name: str = "",
+    pub exe: str = "",
+}
+
+pub struct WindowRectInfo {
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    pub w: f32 = 1180.0,
+    pub h: f32 = 760.0,
+}
+
+pub service GfsPlatform {
+    fn copy_text(text: str, hwnd: u64) -> bool;
+    fn open_url(url: str, browser: Option<str>) -> bool;
+    fn browsers() -> Vec<BrowserInfo>;
+    fn system_light() -> bool;
+    fn reduce_motion() -> bool;
+    fn window_rect(host: u64) -> WindowRectInfo;
+    fn is_maximized(host: u64) -> bool;
+    fn window_hwnd(host: u64) -> u64;
+    fn set_custom_chrome(host: u64, on: bool);
+    fn set_chrome_layout(host: u64, w: f32, title_h: f32, btn_w: f32);
+    fn set_chrome_hits(host: u64, hits: [f32]);
+    fn minimize(host: u64);
+    fn toggle_maximize(host: u64);
+    fn request_close(host: u64);
+    fn show_maximized(host: u64);
+    fn set_window_rect(host: u64, x: f32, y: f32, w: f32, h: f32);
+}
+
+pub layer PlatformLive: GfsPlatform needs { gfs_win.WinDesktop, ui.ChromeHost, std.sys.Fs, std.sys.Env } {
+    fn copy_text(text: str, hwnd: u64) -> bool {
+        if hwnd == 0u64 { return false }
+        gfs_win.clipboard_set_text_for_window(hwnd, text)
+    }
+
+    fn open_url(url: str, browser: Option<str>) -> bool {
+        match browser {
+            .Some(exe) => {
+                if exe.trim().is_empty() {
+                    gfs_win.shell_open(url)
+                } else {
+                    gfs_win.shell_open_url_with(exe, url)
+                }
+            },
+            .None => gfs_win.shell_open(url),
+        }
+    }
+
+    fn browsers() -> Vec<BrowserInfo> {
+        let out: Vec<BrowserInfo> = []
+        let raw = gfs_win.installed_browsers()
+        for b in raw {
+            out.push(BrowserInfo { name: b.name.clone(), exe: b.exe.clone() })
+        }
+        out
+    }
+
+    fn system_light() -> bool {
+        gfs_win.apps_use_light_theme()
+    }
+
+    fn reduce_motion() -> bool {
+        gfs_win.reduce_motion_enabled()
+    }
+
+    fn window_rect(host: u64) -> WindowRectInfo {
+        let arr: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+        let slice: [f32] = std.buf.slice_mut<f32>(mut arr.items, 0u64, 4u64)
+        let _ = ui.ChromeHost.window_rect(host, mut slice)
+        WindowRectInfo { x: arr[0], y: arr[1], w: arr[2], h: arr[3] }
+    }
+
+    fn is_maximized(host: u64) -> bool {
+        ui.ChromeHost.is_maximized(host) != 0u64
+    }
+
+    fn window_hwnd(host: u64) -> u64 {
+        ui.ChromeHost.hwnd(host)
+    }
+
+    fn set_custom_chrome(host: u64, on: bool) {
+        let _ = ui.ChromeHost.set_custom(host, if on { 1u64 } else { 0u64 })
+    }
+
+    fn set_chrome_layout(host: u64, w: f32, title_h: f32, btn_w: f32) {
+        let min_left = w - btn_w * 3.0
+        let max_left = w - btn_w * 2.0
+        let close_left = w - btn_w
+        let _ = ui.ChromeHost.set_layout(host, title_h, btn_w, min_left, max_left, close_left)
+    }
+
+    fn set_chrome_hits(host: u64, hits: [f32]) {
+        let _ = ui.ChromeHost.set_hits(host, hits)
+    }
+
+    fn minimize(host: u64) {
+        let _ = ui.ChromeHost.minimize(host)
+    }
+
+    fn toggle_maximize(host: u64) {
+        let _ = ui.ChromeHost.toggle_maximize(host)
+    }
+
+    fn request_close(host: u64) {
+        let _ = ui.ChromeHost.request_close(host)
+    }
+
+    fn show_maximized(host: u64) {
+        let _ = ui.ChromeHost.show_maximized(host)
+    }
+
+    fn set_window_rect(host: u64, x: f32, y: f32, w: f32, h: f32) {
+        let _ = ui.ChromeHost.set_window_rect(host, x, y, w, h)
+    }
+}
+
+/// 无窗口/测试用平台层：不触碰 FFI，返回稳定的默认值。
+pub layer PlatformFake: GfsPlatform {
+    fn copy_text(text: str, hwnd: u64) -> bool {
+        let _ = text
+        let _ = hwnd
+        true
+    }
+    fn open_url(url: str, browser: Option<str>) -> bool {
+        let _ = url
+        let _ = browser
+        true
+    }
+    fn browsers() -> Vec<BrowserInfo> {
+        let out: Vec<BrowserInfo> = []
+        out.push(BrowserInfo { name: "System Default", exe: "" })
+        out
+    }
+    fn system_light() -> bool { true }
+    fn reduce_motion() -> bool { false }
+    fn window_rect(host: u64) -> WindowRectInfo {
+        let _ = host
+        WindowRectInfo {}
+    }
+    fn is_maximized(host: u64) -> bool {
+        let _ = host
+        false
+    }
+    fn window_hwnd(host: u64) -> u64 {
+        let _ = host
+        0u64
+    }
+    fn set_custom_chrome(host: u64, on: bool) {
+        let _ = host
+        let _ = on
+    }
+    fn set_chrome_layout(host: u64, w: f32, title_h: f32, btn_w: f32) {
+        let _ = host
+        let _ = w
+        let _ = title_h
+        let _ = btn_w
+    }
+    fn set_chrome_hits(host: u64, hits: [f32]) {
+        let _ = host
+        let _ = hits
+    }
+    fn minimize(host: u64) { let _ = host }
+    fn toggle_maximize(host: u64) { let _ = host }
+    fn request_close(host: u64) { let _ = host }
+    fn show_maximized(host: u64) { let _ = host }
+    fn set_window_rect(host: u64, x: f32, y: f32, w: f32, h: f32) {
+        let _ = host
+        let _ = x
+        let _ = y
+        let _ = w
+        let _ = h
+    }
+}

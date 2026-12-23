@@ -1,0 +1,605 @@
+namespace gfs_core;
+
+// ============================================================================
+// 提交时间 ETag 缓存（纯值类型，按「仓库 + 分支」键线性查找/更新）
+// ============================================================================
+
+pub struct CommitCacheEntry {
+    pub full_name: str = "",
+    pub branch: str = "",
+    pub etag: str = "",
+    pub committed_at: Option<i64> = .None,
+}
+
+pub struct CommitCache {
+    pub entries: Vec<CommitCacheEntry> = [],
+}
+
+priv fn gh_cache_find(cache: CommitCache, full_name: str, branch: str) -> Option<CommitCacheEntry> {
+    for e in cache.entries {
+        if e.full_name == full_name && e.branch == branch {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+priv fn gh_cache_upsert(mut cache: CommitCache, entry: CommitCacheEntry) {
+    for i in 0..cache.entries.len() {
+        if cache.entries[i].full_name == entry.full_name && cache.entries[i].branch == entry.branch {
+            cache.entries[i] = entry.clone()
+            return
+        }
+    }
+    cache.entries.push(entry.clone())
+}
+
+// ============================================================================
+// 内部通用工具
+// ============================================================================
+
+// 纯函数 error_from_response 需要显式时区偏移以便离线测试精确断言文案；
+// 网络入口没有传入偏移时按东八区（目标用户默认时区）展示配额重置时间。
+priv const GH_DEFAULT_LOCAL_OFFSET_SECS: i64 = 28800i64;
+
+priv fn gh_decode_api_error(status: u16, reason: str) -> ApiError {
+    ApiError {
+        status: .Some(status),
+        message: "GitHub 返回了无法解析的数据",
+        detail: reason.clone(),
+    }
+}
+
+priv fn gh_send(req: GfsHttpReq) -> GfsHttpResp needs { GfsHttp } fails { ApiError } {
+    let r: Result<GfsHttpResp, GfsHttpError> = try GfsHttp.send(req)
+    match r {
+        .Ok(resp) => resp,
+        .Err(e) => fail api_error_network(e.detail),
+    }
+}
+
+priv fn gh_check_status(resp: GfsHttpResp) fails { ApiError } {
+    if !resp.is_ok() {
+        fail github_error_from_response(resp.status, resp.headers, resp.text(), GH_DEFAULT_LOCAL_OFFSET_SECS)
+    }
+}
+
+// query 百分号编码只保留 RFC 3986 unreserved 字符（A-Z a-z 0-9 - . _ ~），
+// 其余一律按 UTF-8 字节编码为大写 %XX（空格因此是 %20 而不是 +）。
+priv fn gh_percent_encode_query(s: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        let safe = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8 || b == 46u8 || b == 95u8 || b == 126u8
+        if safe {
+            out.push(b)
+        } else {
+            out.push(37u8)
+            out.push_str(std.text.fmt_hex_u64_upper(b.to_u64(), 2u64))
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn gh_commits_path(full_name: str, branch: str) -> str {
+    if branch.is_empty() {
+        "/repos/${full_name}/commits?per_page=1"
+    } else {
+        "/repos/${full_name}/commits?per_page=1&sha=${gh_percent_encode_query(branch)}"
+    }
+}
+
+priv fn gh_parse_u64_opt(s: str) -> Option<u64> {
+    let v: Option<u64> = try {
+        .Some(std.num.parse_u64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    v
+}
+
+priv fn gh_parse_i64_opt(s: str) -> Option<i64> {
+    let v: Option<i64> = try {
+        .Some(std.num.parse_i64(s.trim())?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    v
+}
+
+priv fn gh_header_value(headers: [(str, str)], name: str) -> str {
+    let target = name.lower()
+    for h in headers {
+        if h.0.lower() == target {
+            return h.1.clone()
+        }
+    }
+    ""
+}
+
+// ============================================================================
+// JSON DTO 解析（严格校验整段 JSON，语义对齐参考端 serde 默认与必填规则）
+// ============================================================================
+
+// 在借用 Cursor 上复制一份做 skip_value + at_end，确保整段文档是合法单个 JSON 值；
+// 否则仅按字段查找会漏掉文档后半段的语法错误或尾随垃圾，与 serde_json::from_slice 不一致。
+priv fn gh_validate_json_doc(root: std.json.Cursor) fails { std.json.Bad } {
+    let checker = root
+    checker.skip_value()?
+    if !checker.at_end() {
+        fail std.json.Bad { at: checker.offset(), field: .None, expected: "end of input", found: .Other }
+    }
+}
+
+priv fn gh_parse_repo_dto(c: std.json.Cursor) -> RepoRow fails { std.json.Bad } {
+    let id = c.field("id")?.as_u64()?
+    let full_name = c.field("full_name")?.as_str()?
+    let name = c.field("name")?.as_str()?
+    let owner_login = c.field("owner")?.field("login")?.as_str()?
+    let fork = c.bool_or("fork", false)?
+    let description = c.str_or("description", "")?
+    // GitHub 有时返回空白字符串作为 homepage，参考端会 trim 判空后清洗为 None。
+    let homepage: Option<str> = match c.opt_str("homepage")? {
+        .Some(h) => if h.trim().is_empty() { .None } else { .Some(h) },
+        .None => .None,
+    }
+    let default_branch = c.str_or("default_branch", "")?
+    let (pf, pb): (Option<str>, Option<str>) = match c.opt_field("parent")? {
+        .Some(p) => {
+            if (p.kind()?) is .Null {
+                (.None, .None)
+            } else {
+                (.Some(p.field("full_name")?.as_str()?), .Some(p.field("default_branch")?.as_str()?))
+            }
+        },
+        .None => (.None, .None),
+    }
+    let html_url = c.str_or("html_url", "")?
+    let private = c.bool_or("private", false)?
+    let archived = c.bool_or("archived", false)?
+    let stars = c.u64_or("stargazers_count", 0u64)?
+    let language: Option<str> = c.opt_str("language")?
+    RepoRow {
+        id,
+        full_name,
+        owner: owner_login,
+        name,
+        fork,
+        description,
+        homepage,
+        default_branch,
+        parent_full_name: pf,
+        parent_default_branch: pb,
+        html_url,
+        private,
+        archived,
+        stars,
+        language,
+        latest_commit_at: .None,
+    }
+}
+
+priv fn gh_parse_repo_list(text: str) -> Vec<RepoRow> fails { std.json.Bad } {
+    // bytes 必须先绑定到局部变量，保证 Cursor 内部切片在整个解析期间有稳定生命周期。
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    gh_validate_json_doc(root)?
+    let out: Vec<RepoRow> = []
+    while true {
+        match root.next_elem()? {
+            .Some(el) => out.push(gh_parse_repo_dto(el)?),
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn gh_decode_repos(status: u16, text: str) -> Vec<RepoRow> fails { ApiError } {
+    let r: Result<Vec<RepoRow>, std.json.Bad> = try gh_parse_repo_list(text)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail gh_decode_api_error(status, std.json.Bad.format(e)),
+    }
+}
+
+// 对齐参考 CommitDto：先选定 committer（存在即优先），仅当 committer 缺失/null 才回退 author；
+// 选中签名后日期缺失默认 ""，日期解析失败返回 None 而不是 JSON 解码错误。
+priv fn gh_parse_commit_time(text: str) -> Option<i64> fails { std.json.Bad } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    gh_validate_json_doc(root)?
+    match root.next_elem()? {
+        .None => .None,
+        .Some(el) => {
+            let date_str: Option<str> = match el.opt_field("commit")? {
+                .Some(cm) => match cm.opt_field("committer")? {
+                    .Some(sig) => {
+                        if (sig.kind()?) is .Null {
+                            match cm.opt_field("author")? {
+                                .Some(a) => .Some(a.str_or("date", "")?),
+                                .None => .None,
+                            }
+                        } else {
+                            .Some(sig.str_or("date", "")?)
+                        }
+                    },
+                    .None => match cm.opt_field("author")? {
+                        .Some(sig) => .Some(sig.str_or("date", "")?),
+                        .None => .None,
+                    },
+                },
+                .None => .None,
+            }
+            match date_str {
+                .Some(ds) => {
+                    let pr: Result<std.time.Timestamp, std.Malformed> = try std.time.parse_rfc3339(ds)
+                    match pr {
+                        .Ok(ts) => .Some(ts.ns / 1_000_000_000i64),
+                        .Err(_) => .None,
+                    }
+                },
+                .None => .None,
+            }
+        },
+    }
+}
+
+priv fn gh_decode_commit_time(status: u16, text: str) -> Option<i64> fails { ApiError } {
+    let r: Result<Option<i64>, std.json.Bad> = try gh_parse_commit_time(text)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail gh_decode_api_error(status, std.json.Bad.format(e)),
+    }
+}
+
+priv fn gh_parse_parent_tuple(text: str) -> Option<(str, str)> fails { std.json.Bad } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    gh_validate_json_doc(root)?
+    match root.opt_field("parent")? {
+        .Some(p) => {
+            if (p.kind()?) is .Null {
+                .None
+            } else {
+                .Some((p.field("full_name")?.as_str()?, p.field("default_branch")?.as_str()?))
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn gh_decode_parent_tuple(status: u16, text: str) -> Option<(str, str)> fails { ApiError } {
+    let r: Result<Option<(str, str)>, std.json.Bad> = try gh_parse_parent_tuple(text)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail gh_decode_api_error(status, std.json.Bad.format(e)),
+    }
+}
+
+priv fn gh_parse_compare(text: str) -> (u64, u64) fails { std.json.Bad } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    gh_validate_json_doc(root)?
+    (root.u64_or("behind_by", 0u64)?, root.u64_or("ahead_by", 0u64)?)
+}
+
+priv fn gh_decode_compare(status: u16, text: str) -> (u64, u64) fails { ApiError } {
+    let r: Result<(u64, u64), std.json.Bad> = try gh_parse_compare(text)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail gh_decode_api_error(status, std.json.Bad.format(e)),
+    }
+}
+
+priv fn gh_parse_merge_type(text: str) -> Option<str> fails { std.json.Bad } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    gh_validate_json_doc(root)?
+    root.opt_str("merge_type")?
+}
+
+priv fn gh_decode_merge_type(status: u16, text: str) -> Option<str> fails { ApiError } {
+    let r: Result<Option<str>, std.json.Bad> = try gh_parse_merge_type(text)
+    match r {
+        .Ok(v) => v,
+        .Err(e) => fail gh_decode_api_error(status, std.json.Bad.format(e)),
+    }
+}
+
+struct GhErrorBody {
+    raw_message: str = "",
+    doc_url: Option<str> = .None,
+}
+
+priv fn gh_parse_error_body(text: str) -> GhErrorBody fails { std.json.Bad } {
+    let bytes: Vec<u8> = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    gh_validate_json_doc(root)?
+    GhErrorBody { raw_message: root.str_or("message", "")?, doc_url: root.opt_str("documentation_url")? }
+}
+
+// ============================================================================
+// 公开 API
+// ============================================================================
+
+pub fn github_error_from_response(status: u16, headers: [(str, str)], body_text: str, local_offset_secs: i64) -> ApiError {
+    // 非 JSON 或非对象 body（如 HTML 网关错误页）在参考端 unwrap_or 默认空 ErrorDto。
+    let body: GhErrorBody = try {
+        gh_parse_error_body(body_text)?
+    } catch {
+        std.json.Bad { .. } => GhErrorBody {},
+    }
+    let raw_message = body.raw_message
+    let lower_message = raw_message.lower()
+    let remaining = gh_parse_u64_opt(gh_header_value(headers, "x-ratelimit-remaining"))
+    let reset = gh_parse_i64_opt(gh_header_value(headers, "x-ratelimit-reset"))
+    let retry_after = gh_parse_u64_opt(gh_header_value(headers, "retry-after"))
+
+    // 主限流看 remaining=0；仓库级 403 文案（或 451）比 retry-after 更明确，优先判为拦截；
+    // 三类判定互斥，避免同一 403 既展示配额重置又展示限流文案而误导用户。
+    let primary = remaining == .Some(0u64) || lower_message.contains("api rate limit exceeded")
+    let blocked = !primary && (lower_message.contains("repository access blocked") || status == 451u16)
+    let secondary = !primary && !blocked && (retry_after.is_some() || lower_message.contains("secondary rate limit") || status == 429u16)
+
+    let db = std.text.Builder.new()
+    match body.doc_url {
+        .Some(url) => {
+            if !url.is_empty() { db.push_str("文档：${url}\n") }
+        },
+        .None => (),
+    }
+
+    let message: str = if primary {
+        match remaining {
+            .Some(r) => db.push_str("剩余 API 额度：${r}\n"),
+            .None => (),
+        }
+        match reset {
+            .Some(unix_secs) => {
+                let t = civil_from_unix(unix_secs, local_offset_secs)
+                db.push_str("额度重置：${format_ymd_hm(t)}\n")
+            },
+            .None => db.push_str("请等待配额窗口重置后重试。\n"),
+        }
+        "API 配额已用尽"
+    } else if secondary {
+        db.push_str("GitHub 次级限流（请求过于频繁），与剩余额度无关。\n")
+        match retry_after {
+            .Some(seconds) => db.push_str("请等待 ${seconds} 秒后重试。\n"),
+            .None => db.push_str("请至少等待 1 分钟后重试。\n"),
+        }
+        "请求过于频繁"
+    } else if blocked {
+        db.push_str("GitHub 返回：Repository access blocked\n")
+        db.push_str("该仓库或其上游仓库被限制访问，也可能是组织限制了第三方应用。\n")
+        db.push_str("这不是 API 额度问题，等待额度重置不会恢复；请在浏览器打开该仓库确认。\n")
+        "仓库访问被 GitHub 拦截"
+    } else if raw_message.is_empty() {
+        match status {
+            401u16 => "Token 无效或已过期",
+            403u16 => "没有权限访问该资源",
+            404u16 => "仓库不存在或不可访问",
+            409u16 => "与上游存在合并冲突",
+            _ => "GitHub 请求失败（HTTP ${status}）",
+        }
+    } else {
+        raw_message.clone()
+    }
+
+    let detail_raw = std.text.Builder.finish(move db)
+    ApiError {
+        status: .Some(status),
+        message,
+        detail: detail_raw.trim(),
+    }
+}
+
+pub fn github_api_error_from_resp(resp: GfsHttpResp, local_offset_secs: i64) -> ApiError {
+    let pairs: Vec<(str, str)> = []
+    for h in resp.headers {
+        pairs.push((h.0.clone(), h.1.clone()))
+    }
+    github_error_from_response(resp.status, pairs, resp.text(), local_offset_secs)
+}
+
+pub fn github_list_repos(token: str) -> Vec<RepoRow> needs { GfsHttp } fails { ApiError } {
+    let all: Vec<RepoRow> = []
+    let page: u64 = 1u64
+    loop {
+        let path = "/user/repos?affiliation=owner&sort=updated&per_page=100&page=${page}"
+        let resp = gh_send(GfsHttpReq.get(path, token))?
+        gh_check_status(resp)?
+        let rows = gh_decode_repos(resp.status, resp.text())?
+        let count = rows.len()
+        for r in rows { all.push(r.clone()) }
+        if count < 100u64 { break }
+        page += 1u64
+        if page > 100u64 { break }
+    }
+    all
+}
+
+pub fn github_latest_commit_at(token: str, full_name: str, branch: str, mut cache: CommitCache) -> Option<i64> needs { GfsHttp } fails { ApiError } {
+    let path = gh_commits_path(full_name, branch)
+    let cached: Option<CommitCacheEntry> = gh_cache_find(cache, full_name, branch)
+    // 仅在缓存中有非空 ETag 时携带 If-None-Match；空 ETag 发送条件头没有意义。
+    let base = GfsHttpReq.get(path, token)
+    let req = match cached {
+        .Some(c) => {
+            if c.etag.is_empty() {
+                base
+            } else {
+                GfsHttpReq.with_etag(move base, c.etag)
+            }
+        },
+        .None => base,
+    }
+    let resp = gh_send(req)?
+    if resp.status == 304u16 {
+        // 304 不更新 ETag，直接回放缓存的提交时间；无缓存或缓存时间为空时为 None。
+        return match cached {
+            .Some(c) => c.committed_at,
+            .None => .None,
+        }
+    }
+    gh_check_status(resp)?
+    let etag = resp.etag()
+    let committed_at = gh_decode_commit_time(resp.status, resp.text())?
+    if !etag.is_empty() {
+        gh_cache_upsert(mut cache, CommitCacheEntry {
+            full_name: full_name.clone(),
+            branch: branch.clone(),
+            etag: etag,
+            committed_at,
+        })
+    }
+    committed_at
+}
+
+pub fn github_parent_of(token: str, full_name: str) -> Option<(str, str)> needs { GfsHttp } fails { ApiError } {
+    let resp = gh_send(GfsHttpReq.get("/repos/${full_name}", token))?
+    gh_check_status(resp)?
+    gh_decode_parent_tuple(resp.status, resp.text())?
+}
+
+pub fn github_compare(token: str, parent: str, parent_branch: str, owner: str, branch: str) -> (u64, u64) needs { GfsHttp } fails { ApiError } {
+    let path = "/repos/${parent}/compare/${parent_branch}...${owner}:${branch}"
+    let resp = gh_send(GfsHttpReq.get(path, token))?
+    gh_check_status(resp)?
+    gh_decode_compare(resp.status, resp.text())?
+}
+
+pub fn github_merge_upstream(token: str, full_name: str, branch: str) -> Option<str> needs { GfsHttp } fails { ApiError } {
+    let path = "/repos/${full_name}/merge-upstream"
+    let body = "{\"branch\":${std.json.encode(branch)}}"
+    let resp = gh_send(GfsHttpReq.post(path, token, body))?
+    gh_check_status(resp)?
+    gh_decode_merge_type(resp.status, resp.text())?
+}
+
+pub fn github_check_one(token: str, row: RepoRow) -> RepoStatus needs { GfsHttp } {
+    let cached_parent: Option<(str, str)> = match row.parent_full_name {
+        .Some(pf) => match row.parent_default_branch {
+            .Some(pb) => .Some((pf.clone(), pb.clone())),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let parent_opt: Option<(str, str)> = match cached_parent {
+        .Some(p) => .Some(p),
+        .None => {
+            let pr: Result<Option<(str, str)>, ApiError> = try github_parent_of(token, row.full_name)
+            match pr {
+                .Ok(po) => po,
+                .Err(e) => {
+                    let is404 = match e.status {
+                        .Some(s) => s == 404u16,
+                        .None => false,
+                    }
+                    if is404 {
+                        return status_problem("父仓库不可用", "无法获取上游父仓库信息。可能上游仓库已被删除、已转为私有，或当前 Token 没有访问权限。")
+                    }
+                    return status_problem("检查失败", api_error_display(e))
+                },
+            }
+        },
+    }
+    let .Some(p) = parent_opt else {
+        return status_problem("父仓库不可用", "该仓库不是 Fork，或 GitHub 没有返回上游父仓库信息。")
+    }
+    let cr: Result<(u64, u64), ApiError> = try github_compare(token, p.0, p.1, row.owner, row.default_branch)
+    match cr {
+        .Ok(pair) => {
+            if pair.0 > 0u64 {
+                status_behind(pair.0, pair.1)
+            } else if pair.1 > 0u64 {
+                status_ahead(pair.1)
+            } else {
+                status_latest()
+            }
+        },
+        .Err(e) => status_problem("检查失败", api_error_display(e)),
+    }
+}
+
+pub fn github_sync_one(token: str, row: RepoRow) -> SyncOutcome needs { GfsHttp } {
+    let mr: Result<Option<str>, ApiError> = try github_merge_upstream(token, row.full_name, row.default_branch)
+    match mr {
+        .Ok(mt) => match mt {
+            .Some(kind) => {
+                if kind == "none" {
+                    SyncOutcome.Latest
+                } else if kind == "merge" {
+                    SyncOutcome.Updated { text: "已同步（合并提交）" }
+                } else {
+                    SyncOutcome.Updated { text: "已同步" }
+                }
+            },
+            .None => SyncOutcome.Updated { text: "已同步" },
+        },
+        .Err(e) => {
+            let is409 = match e.status {
+                .Some(s) => s == 409u16,
+                .None => false,
+            }
+            if is409 { SyncOutcome.Conflict } else { SyncOutcome.Failed { error: e.clone() } }
+        },
+    }
+}
+
+pub fn github_latest_commit_batch(token: str, rows: [RepoRow], mut cache: CommitCache, max_in_flight: u64) -> Vec<Option<i64>> needs { GfsHttp } {
+    let reqs: Vec<GfsHttpReq> = []
+    for r in rows {
+        let path = gh_commits_path(r.full_name, r.default_branch)
+        let etag_s: str = match gh_cache_find(cache, r.full_name, r.default_branch) {
+            .Some(c) => c.etag.clone(),
+            .None => "",
+        }
+        let base = GfsHttpReq.get(path, token)
+        if etag_s.is_empty() {
+            reqs.push(base)
+        } else {
+            reqs.push(GfsHttpReq.with_etag(move base, etag_s))
+        }
+    }
+
+    let results = GfsHttp.send_many(reqs, max_in_flight)
+    let out: Vec<Option<i64>> = []
+    for i in 0..rows.len() {
+        let r = rows[i]
+        match results[i] {
+            .Ok(resp) => {
+                if resp.status == 304u16 {
+                    match gh_cache_find(cache, r.full_name, r.default_branch) {
+                        .Some(c) => out.push(c.committed_at),
+                        .None => out.push(.None),
+                    }
+                } else if resp.is_ok() {
+                    let etag = resp.etag()
+                    let pr: Result<Option<i64>, std.json.Bad> = try gh_parse_commit_time(resp.text())
+                    match pr {
+                        .Ok(ts) => {
+                            if !etag.is_empty() {
+                                gh_cache_upsert(mut cache, CommitCacheEntry {
+                                    full_name: r.full_name.clone(),
+                                    branch: r.default_branch.clone(),
+                                    etag: etag,
+                                    committed_at: ts,
+                                })
+                            }
+                            out.push(ts)
+                        },
+                        .Err(_) => out.push(.None),
+                    }
+                } else {
+                    out.push(.None)
+                }
+            },
+            .Err(_) => out.push(.None),
+        }
+    }
+    out
+}

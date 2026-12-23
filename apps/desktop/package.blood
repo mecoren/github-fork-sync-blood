@@ -1,0 +1,28 @@
+Package {
+    name: "gfs-desktop"
+    entry: "gfs_desktop.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "CryptProtectData", "CryptUnprotectData", "LocalAlloc", "LocalFree", "GetLastError", "RtlMoveMemory",
+            "ShellExecuteW", "OpenClipboard", "CloseClipboard", "EmptyClipboard",
+            "GetClipboardData", "SetClipboardData", "IsClipboardFormatAvailable",
+            "GlobalAlloc", "GlobalFree", "GlobalLock", "GlobalUnlock", "GlobalSize",
+            "RegOpenKeyExW", "RegCloseKey", "RegQueryValueExW", "RegEnumKeyExW",
+            "SystemParametersInfoW", "Sleep", "CreateWindowExW", "DestroyWindow",
+            "blood_ui_*",
+        ]
+        windows: Link {
+            libs: ["crypt32", "kernel32", "user32", "shell32", "advapi32"]
+        }
+    }
+    deps: [
+        Dep { name: "gfs-core" }
+        Dep { name: "gfs-win", allow_ffi: true }
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http.tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

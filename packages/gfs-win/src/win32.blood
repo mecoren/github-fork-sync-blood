@@ -1,0 +1,383 @@
+namespace gfs_win;
+
+/// Win32 桌面集成服务：剪贴板、ShellExecute、注册表（系统主题/动画/浏览器）。
+/// 所有指针参数通过 `u64` 值或 `@ptr` 切片传递，不写 C shim、不依赖 `std.Unsafe`。
+pub shareable extern service WinDesktop {
+    priv fn shell_execute_w(hwnd: u64, @ptr verb: [u16], @ptr file: [u16], @ptr params: [u16], @ptr dir: [u16], show_cmd: i32) -> u64 = "ShellExecuteW";
+    priv fn open_clipboard(hwnd: u64) -> i32 = "OpenClipboard";
+    priv fn close_clipboard() -> i32 = "CloseClipboard";
+    priv fn empty_clipboard() -> i32 = "EmptyClipboard";
+    priv fn get_clipboard_data(fmt: u32) -> u64 = "GetClipboardData";
+    priv fn set_clipboard_data(fmt: u32, hmem: u64) -> u64 = "SetClipboardData";
+    priv fn is_clipboard_format_available(fmt: u32) -> i32 = "IsClipboardFormatAvailable";
+    priv fn global_alloc(flags: u32, bytes: std.ffi.CSize) -> u64 = "GlobalAlloc";
+    priv fn global_free(h: u64) -> u64 = "GlobalFree";
+    priv fn global_lock(h: u64) -> u64 = "GlobalLock";
+    priv fn global_unlock(h: u64) -> i32 = "GlobalUnlock";
+    priv fn global_size(h: u64) -> u64 = "GlobalSize";
+    priv fn move_to_addr(dst: u64, @ptr src: [u8], n: std.ffi.CSize) = "RtlMoveMemory";
+    priv fn move_from_addr(@ptr mut dst: [u8], src: u64, n: std.ffi.CSize) = "RtlMoveMemory";
+    priv fn reg_open_key_w(hkey: u64, @ptr subkey: [u16], options: u32, sam: u32, @ptr mut out_h: [u64]) -> i32 = "RegOpenKeyExW";
+    priv fn reg_close_key(hkey: u64) -> i32 = "RegCloseKey";
+    priv fn reg_query_size(hkey: u64, @ptr name: [u16], reserved: u64, @ptr mut out_type: [u32], data: u64, @ptr mut data_len: [u32]) -> i32 = "RegQueryValueExW";
+    priv fn reg_query_data(hkey: u64, @ptr name: [u16], reserved: u64, @ptr mut out_type: [u32], @ptr mut data: [u8], @ptr mut data_len: [u32]) -> i32 = "RegQueryValueExW";
+    priv fn reg_enum_key_w(hkey: u64, index: u32, @ptr mut name: [u16], @ptr mut name_len: [u32], reserved: u64, cls: u64, cls_len: u64, last_write: u64) -> i32 = "RegEnumKeyExW";
+    priv fn system_parameters_info_w(action: u32, param: u32, @ptr mut pv: [u32], win_ini: u32) -> i32 = "SystemParametersInfoW";
+    priv fn get_last_error() -> u32 = "GetLastError";
+    priv fn sleep_ms(ms: u32) = "Sleep";
+    priv fn create_window_ex_w(ex_style: u32, @ptr cls: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, inst: u64, param: u64) -> u64 = "CreateWindowExW";
+    priv fn destroy_window(hwnd: u64) -> i32 = "DestroyWindow";
+}
+
+priv const CF_UNICODETEXT: u32 = 13u32
+priv const GMEM_MOVEABLE_ZERO: u32 = 0x0042u32 // GMEM_MOVEABLE | GMEM_ZEROINIT
+priv const HKEY_CURRENT_USER_W: u64 = 0xffffffff80000001u64
+priv const HKEY_LOCAL_MACHINE_W: u64 = 0xffffffff80000002u64
+priv const KEY_READ_W: u32 = 0x20019u32
+priv const REG_SZ_W: u32 = 1u32
+priv const REG_EXPAND_SZ_W: u32 = 2u32
+priv const REG_DWORD_W: u32 = 4u32
+priv const SPI_GETCLIENTAREAANIMATION_W: u32 = 0x1042u32
+
+fn wide_nul(s: str) -> Vec<u16> {
+    let v = std.utf16.utf8_to_utf16(s)
+    v.push(0u16)
+    v
+}
+
+fn wide_empty() -> Vec<u16> {
+    let v: Vec<u16> = []
+    v.push(0u16)
+    v
+}
+
+/// 打开外部 URL 或本地程序（默认 verb 为 open）。返回值 > 32 表示成功（ShellExecuteW 约定）。
+pub fn shell_open(target: str) -> bool needs { WinDesktop } {
+    shell_open_verb(target, "")
+}
+
+pub fn shell_open_verb(target: str, verb: str) -> bool needs { WinDesktop } {
+    let file_w = wide_nul(target)
+    let verb_w = wide_nul(verb)
+    let empty_w = wide_empty()
+    let r: u64 = if verb.is_empty() {
+        WinDesktop.shell_execute_w(0u64, empty_w.view_of(), file_w.view_of(), empty_w.view_of(), empty_w.view_of(), 1i32)
+    } else {
+        WinDesktop.shell_execute_w(0u64, verb_w.view_of(), file_w.view_of(), empty_w.view_of(), empty_w.view_of(), 1i32)
+    }
+    r > 32u64
+}
+
+/// 写入 Unicode 文本到系统剪贴板（成功后内存所有权移交系统，不再 GlobalFree）。
+fn clip_err_pack(stage: u64) -> u64 needs { WinDesktop } {
+    (stage << 32u64) | WinDesktop.get_last_error().to_u64()
+}
+
+/// 其他程序（剪贴板历史、办公软件）常瞬时占用剪贴板：有限次数短暂退避重试。
+fn open_clipboard_retry(hwnd: u64) -> bool needs { WinDesktop } {
+    let i: u64 = 0u64
+    while i < 10u64 {
+        if WinDesktop.open_clipboard(hwnd) != 0i32 { return true }
+        WinDesktop.sleep_ms(20u32)
+        i += 1u64
+    }
+    false
+}
+
+pub fn clipboard_set_text_for_window(hwnd: u64, text: str) -> bool needs { WinDesktop } {
+    clipboard_set_text_code_for_window(hwnd, text) == 0u64
+}
+
+/// 返回 0 表示成功；非 0 编码 `stage << 32 | GetLastError`，便于定位剪贴板失败步骤。
+pub fn clipboard_set_text_code_for_window(hwnd: u64, text: str) -> u64 needs { WinDesktop } {
+    if !open_clipboard_retry(hwnd) { return clip_err_pack(1u64) }
+    defer { let _ = WinDesktop.close_clipboard() }
+    if WinDesktop.empty_clipboard() == 0i32 { return clip_err_pack(2u64) }
+    let w = wide_nul(text)
+    let byte_len: u64 = w.len() * 2u64
+    let h = WinDesktop.global_alloc(GMEM_MOVEABLE_ZERO, std.ffi.CSize.from_u64(byte_len))
+    if h == 0u64 { return clip_err_pack(3u64) }
+    let locked = WinDesktop.global_lock(h)
+    if locked == 0u64 {
+        let _ = WinDesktop.global_free(h)
+        return clip_err_pack(4u64)
+    }
+    // 手工按小端打包 u16 为字节后一次拷入全局块，避免任何指针强转。
+    let bytes_buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    for i in 0..w.len() {
+        let u = w[i].to_u64()
+        bytes_buf[i * 2u64] = (u & 0xffu64).to_u8()
+        bytes_buf[i * 2u64 + 1u64] = ((u >> 8u64) & 0xffu64).to_u8()
+    }
+    WinDesktop.move_to_addr(locked, bytes_buf.view_of(), std.ffi.CSize.from_u64(byte_len))
+    let _ = WinDesktop.global_unlock(h)
+    let prev = WinDesktop.set_clipboard_data(CF_UNICODETEXT, h)
+    if prev == 0u64 {
+        // SetClipboardData 失败时所有权仍归调用方，释放避免泄漏。
+        let gle = clip_err_pack(5u64)
+        let _ = WinDesktop.global_free(h)
+        return gle
+    }
+    0u64
+}
+
+/// 读取剪贴板 Unicode 文本；剪贴板为空或不含 Unicode 文本时返回 `.None`。
+pub fn clipboard_get_text_for_window(hwnd: u64) -> Option<str> needs { WinDesktop } {
+    if !open_clipboard_retry(hwnd) { return .None }
+    defer { let _ = WinDesktop.close_clipboard() }
+    if WinDesktop.is_clipboard_format_available(CF_UNICODETEXT) == 0i32 { return .None }
+    let h = WinDesktop.get_clipboard_data(CF_UNICODETEXT)
+    if h == 0u64 { return .None }
+    let sz = WinDesktop.global_size(h)
+    if sz < 2u64 { return .Some("") }
+    let p = WinDesktop.global_lock(h)
+    if p == 0u64 { return .None }
+    defer { let _ = WinDesktop.global_unlock(h) }
+    let unit_cap = sz / 2u64
+    let bytes_tmp: Vec<u8> = Vec.filled<u8>(unit_cap * 2u64, 0u8)
+    {
+        let bslice: [u8] = std.buf.slice_mut<u8>(mut bytes_tmp.items, 0u64, unit_cap * 2u64)
+        WinDesktop.move_from_addr(mut bslice, p, std.ffi.CSize.from_u64(unit_cap * 2u64))
+    }
+    let units: Vec<u16> = Vec.filled<u16>(unit_cap, 0u16)
+    let count: u64 = unit_cap
+    for i in 0..unit_cap {
+        let lo = bytes_tmp[i * 2u64].to_u64()
+        let hi = bytes_tmp[i * 2u64 + 1u64].to_u64()
+        let u16v = lo | (hi << 8u64)
+        if u16v == 0u64 {
+            count = i
+            break
+        }
+        units[i] = u16v.to_u16()
+    }
+    .Some(std.utf16.utf16_to_utf8_lossy(units[0..count]))
+}
+
+// ---------------------------------------------------------------------------
+// 注册表读取
+// ---------------------------------------------------------------------------
+
+priv fn reg_open(root: u64, subkey: str) -> Option<u64> needs { WinDesktop } {
+    let sub_w = wide_nul(subkey)
+    let h_arr: Vec<u64> = [0u64]
+    let rc = {
+        let hslice: [u64] = std.buf.slice_mut<u64>(mut h_arr.items, 0u64, 1u64)
+        WinDesktop.reg_open_key_w(root, sub_w.view_of(), 0u32, KEY_READ_W, mut hslice)
+    }
+    if rc != 0i32 || h_arr[0] == 0u64 { return .None }
+    .Some(h_arr[0])
+}
+
+priv fn reg_close(h: u64) needs { WinDesktop } {
+    let _ = WinDesktop.reg_close_key(h)
+}
+
+priv fn reg_read_string(hkey_root: u64, subkey: str, value_name: str) -> Option<str> needs { WinDesktop } {
+    let h = match reg_open(hkey_root, subkey) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    defer reg_close(h)
+    let name_w = wide_nul(value_name)
+    let t_arr: Vec<u32> = [0u32]
+    let len_arr: Vec<u32> = [0u32]
+    let rc_size = {
+        let ts: [u32] = std.buf.slice_mut<u32>(mut t_arr.items, 0u64, 1u64)
+        let ls: [u32] = std.buf.slice_mut<u32>(mut len_arr.items, 0u64, 1u64)
+        WinDesktop.reg_query_size(h, name_w.view_of(), 0u64, mut ts, 0u64, mut ls)
+    }
+    if rc_size != 0i32 { return .None }
+    if t_arr[0] != REG_SZ_W && t_arr[0] != REG_EXPAND_SZ_W { return .None }
+    let cb = len_arr[0].to_u64()
+    if cb < 2u64 { return .Some("") }
+    let buf: Vec<u8> = Vec.filled<u8>(cb, 0u8)
+    let rc = {
+        let ts: [u32] = std.buf.slice_mut<u32>(mut t_arr.items, 0u64, 1u64)
+        let ls: [u32] = std.buf.slice_mut<u32>(mut len_arr.items, 0u64, 1u64)
+        let bs: [u8] = std.buf.slice_mut<u8>(mut buf.items, 0u64, cb)
+        WinDesktop.reg_query_data(h, name_w.view_of(), 0u64, mut ts, mut bs, mut ls)
+    }
+    if rc != 0i32 { return .None }
+    let n_units: u64 = len_arr[0].to_u64() / 2u64
+    let units: Vec<u16> = Vec.filled<u16>(n_units, 0u16)
+    let count: u64 = n_units
+    for i in 0..n_units {
+        let lo = buf[i * 2u64].to_u64()
+        let hi = buf[i * 2u64 + 1u64].to_u64()
+        let u = lo | (hi << 8u64)
+        if u == 0u64 {
+            count = i
+            break
+        }
+        units[i] = u.to_u16()
+    }
+    .Some(std.utf16.utf16_to_utf8_lossy(units[0..count]))
+}
+
+priv fn reg_read_dword(hkey_root: u64, subkey: str, value_name: str) -> Option<u32> needs { WinDesktop } {
+    let h = match reg_open(hkey_root, subkey) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    defer reg_close(h)
+    let name_w = wide_nul(value_name)
+    let t_arr: Vec<u32> = [0u32]
+    let len_arr: Vec<u32> = [4u32]
+    let data: Vec<u8> = [0u8, 0u8, 0u8, 0u8]
+    let rc = {
+        let ts: [u32] = std.buf.slice_mut<u32>(mut t_arr.items, 0u64, 1u64)
+        let ls: [u32] = std.buf.slice_mut<u32>(mut len_arr.items, 0u64, 1u64)
+        let ds: [u8] = std.buf.slice_mut<u8>(mut data.items, 0u64, 4u64)
+        WinDesktop.reg_query_data(h, name_w.view_of(), 0u64, mut ts, mut ds, mut ls)
+    }
+    if rc != 0i32 || t_arr[0] != REG_DWORD_W { return .None }
+    let v = data[0].to_u32() | (data[1].to_u32() << 8u32) | (data[2].to_u32() << 16u32) | (data[3].to_u32() << 24u32)
+    .Some(v)
+}
+
+priv fn reg_enum_subkey_names(hkey_root: u64, subkey: str) -> Vec<str> needs { WinDesktop } {
+    let names: Vec<str> = []
+    let h = match reg_open(hkey_root, subkey) {
+        .Some(v) => v,
+        .None => return names,
+    }
+    defer reg_close(h)
+    let idx: u32 = 0u32
+    while idx < 1024u32 {
+        let name_buf: Vec<u16> = Vec.filled<u16>(256u64, 0u16)
+        let len_arr: Vec<u32> = [255u32]
+        let rc = {
+            let ns: [u16] = std.buf.slice_mut<u16>(mut name_buf.items, 0u64, 256u64)
+            let ls: [u32] = std.buf.slice_mut<u32>(mut len_arr.items, 0u64, 1u64)
+            WinDesktop.reg_enum_key_w(h, idx, mut ns, mut ls, 0u64, 0u64, 0u64, 0u64)
+        }
+        if rc != 0i32 { break }
+        let n = len_arr[0].to_u64()
+        names.push(std.utf16.utf16_to_utf8_lossy(name_buf.view_of()[0..n]))
+        idx += 1u32
+    }
+    names
+}
+// ---------------------------------------------------------------------------
+// 系统外观、减少动态效果与浏览器枚举
+// ---------------------------------------------------------------------------
+
+/// Windows 个性化 `AppsUseLightTheme`（1=浅色，0=深色；缺失时默认浅色）。
+pub fn apps_use_light_theme() -> bool needs { WinDesktop } {
+    let v = reg_read_dword(HKEY_CURRENT_USER_W, "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "AppsUseLightTheme")
+    match v {
+        .Some(n) => n != 0u32,
+        .None => true,
+    }
+}
+
+/// 是否开启“减少动态效果”（客户端区域动画被关闭即视为减少动态效果）。
+pub fn reduce_motion_enabled() -> bool needs { WinDesktop } {
+    let arr: Vec<u32> = [1u32]
+    let ok = {
+        let slice: [u32] = std.buf.slice_mut<u32>(mut arr.items, 0u64, 1u64)
+        WinDesktop.system_parameters_info_w(SPI_GETCLIENTAREAANIMATION_W, 0u32, mut slice, 0u32)
+    }
+    if ok == 0i32 { return false }
+    arr[0] == 0u32
+}
+
+/// 测试与无主窗口场景使用：在当前线程创建一个隐藏的 STATIC 消息窗口，执行回调后再销毁。
+pub fn with_thread_test_window(run: |u64| -> ()) needs { WinDesktop } {
+    let cls_w = wide_nul("STATIC")
+    let title_w = wide_nul("")
+    // WS_OVERLAPPED 且不调用 ShowWindow -> 窗口不显示，不干扰桌面，仅用于绑定剪贴板所有者 HWND。
+    let hwnd = WinDesktop.create_window_ex_w(0u32, cls_w.view_of(), title_w.view_of(), 0u32, 0i32, 0i32, 16i32, 16i32, 0u64, 0u64, 0u64, 0u64)
+    if hwnd != 0u64 {
+        run(hwnd)
+        let _ = WinDesktop.destroy_window(hwnd)
+    }
+}
+
+pub struct BrowserEntry {
+    pub name: str = "",
+    pub exe: str = "",
+}
+
+/// 从注册表 `shell\open\command` 命令行提取可执行文件路径（支持带引号路径与无引号 `.exe` 路径）。
+pub fn extract_exe_from_command(cmd: str) -> str {
+    let t = cmd.trim()
+    if t.is_empty() { return "" }
+    if t.byte(0u64) == 34u8 {
+        let rest = t[1u64..t.len()]
+        let pos: Result<u64, std.NotFound> = try rest.find("\"")
+        match pos {
+            .Ok(idx) => return rest[0u64..idx].clone(),
+            .Err(_) => return rest.clone(),
+        }
+    }
+    let lower = t.lower()
+    let p_exe: Result<u64, std.NotFound> = try lower.find(".exe")
+    match p_exe {
+        .Ok(idx) => return t[0u64..idx + 4u64].trim().clone(),
+        .Err(_) => (),
+    }
+    let p_sp: Result<u64, std.NotFound> = try t.find(" ")
+    match p_sp {
+        .Ok(idx) => t[0u64..idx].clone(),
+        .Err(_) => t.clone(),
+    }
+}
+
+fn expand_env_vars_for_browser(s: str) -> str needs { std.sys.Env } {
+    // 注册表里部分浏览器路径带环境变量前缀，展开常见已知项即可（不引入额外服务）。
+    let pf = match std.sys.Env.var("ProgramFiles") { .Some(v) => v, .None => "C:\\Program Files" }
+    let pfx = match std.sys.Env.var("ProgramFiles(x86)") { .Some(v) => v, .None => "C:\\Program Files (x86)" }
+    let lad = match std.sys.Env.var("LOCALAPPDATA") { .Some(v) => v, .None => "" }
+    s.replace("%ProgramFiles(x86)%", pfx).replace("%ProgramFiles%", pf).replace("%LOCALAPPDATA%", lad)
+}
+
+fn collect_browsers_root(root: u64, base: str, mut out: Vec<BrowserEntry>) needs { WinDesktop, std.sys.Fs, std.sys.Env } {
+    let subs = reg_enum_subkey_names(root, base)
+    for name_key in subs {
+        let app_key = "${base}\\${name_key}"
+        let display = reg_read_string(root, app_key, "")
+        let cmd = reg_read_string(root, "${app_key}\\shell\\open\\command", "")
+        match cmd {
+            .Some(c) => {
+                let raw_exe = extract_exe_from_command(c)
+                let exe = expand_env_vars_for_browser(raw_exe)
+                if !exe.is_empty() && (std.sys.Fs.exists(exe) ?? false) {
+                    let norm = exe.lower()
+                    let seen = false
+                    for e in out {
+                        if e.exe.lower() == norm { seen = true }
+                    }
+                    if !seen {
+                        let label = match display {
+                            .Some(d) => if d.trim().is_empty() { name_key.clone() } else { d },
+                            .None => name_key.clone(),
+                        }
+                        out.push(BrowserEntry { name: label, exe: exe.clone() })
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+/// 枚举系统已安装浏览器（读 HKLM、HKCU 与 WOW6432Node 的 `StartMenuInternet`，按规范化路径去重）。
+pub fn installed_browsers() -> Vec<BrowserEntry> needs { WinDesktop, std.sys.Fs, std.sys.Env } {
+    let out: Vec<BrowserEntry> = []
+    collect_browsers_root(HKEY_LOCAL_MACHINE_W, "SOFTWARE\\Clients\\StartMenuInternet", mut out)
+    collect_browsers_root(HKEY_CURRENT_USER_W, "SOFTWARE\\Clients\\StartMenuInternet", mut out)
+    collect_browsers_root(HKEY_LOCAL_MACHINE_W, "SOFTWARE\\WOW6432Node\\Clients\\StartMenuInternet", mut out)
+    out
+}
+
+/// 用指定可执行文件打开 URL（`ShellExecuteW` 文件为 exe、参数为 url）。
+pub fn shell_open_url_with(exe: str, url: str) -> bool needs { WinDesktop } {
+    let exe_w = wide_nul(exe)
+    let url_w = wide_nul(url)
+    let verb_w = wide_nul("open")
+    let empty_w = wide_empty()
+    let r: u64 = WinDesktop.shell_execute_w(0u64, verb_w.view_of(), exe_w.view_of(), url_w.view_of(), empty_w.view_of(), 1i32)
+    r > 32u64
+}

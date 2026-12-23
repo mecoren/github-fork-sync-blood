@@ -1,0 +1,1514 @@
+namespace gfs_core;
+
+// ============================================================================
+// 跨端会话状态机（一比一移植参考端 gfs-session::Session）
+// ============================================================================
+
+pub struct Cli {
+    pub theme: Option<ThemePref> = .None,
+    pub page: Option<Page> = .None,
+    pub fixture: bool = false,
+    pub opaque_window: bool = false,
+}
+
+pub fn Cli.parse() -> Cli needs { std.sys.Env } {
+    let args = std.os.args()
+    Cli.from_args(args.view_of())
+}
+
+pub fn Cli.from_args(args: [str]) -> Cli {
+    let theme: Option<ThemePref> = .None
+    let page: Option<Page> = .None
+    let fixture: bool = false
+    let opaque_window: bool = false
+    for i in 0..args.len {
+        let a = args[i]
+        if a == "--fixture" { fixture = true }
+        if a == "--opaque-window" { opaque_window = true }
+        if a == "--theme" && i + 1u64 < args.len {
+            theme = match args[i + 1u64] {
+                "dark" => .Some(.Dark),
+                "light" => .Some(.Light),
+                _ => .None,
+            }
+        }
+        if a == "--page" && i + 1u64 < args.len {
+            page = .Some(if args[i + 1u64] == "tokens" {
+                .Tokens
+            } else if args[i + 1u64] == "settings" {
+                .Settings
+            } else {
+                .Repos
+            })
+        }
+    }
+    Cli { theme, page, fixture, opaque_window }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+pub struct Toast {
+    pub id: u64 = 0u64,
+    pub kind: ToastKind = .Info,
+    pub text: str = "",
+}
+
+pub enum DialogKind {
+    SyncConfirm,
+    DeleteToken { id: str, name: str },
+}
+
+pub struct Dialog {
+    pub kind: DialogKind = DialogKind.SyncConfirm,
+    pub count: u64 = 0u64,
+}
+
+pub fn Dialog.title(d: Dialog) -> str {
+    match d.kind {
+        .SyncConfirm => "同步选中的 Fork",
+        .DeleteToken { .. } => "删除 Token",
+    }
+}
+
+pub fn Dialog.body(d: Dialog) -> str {
+    match d.kind {
+        .SyncConfirm => "确定同步 ${d.count} 个 Fork？\n\n将把它们的默认分支更新到上游最新；如果 Fork 有本地改动，可能产生合并提交或冲突。",
+        .DeleteToken { name, .. } => "确定删除「${name}」？此操作无法撤销。",
+    }
+}
+
+pub fn Dialog.confirm_label(d: Dialog) -> str {
+    match d.kind {
+        .SyncConfirm => "开始同步",
+        .DeleteToken { .. } => "删除",
+    }
+}
+
+pub fn Dialog.danger(d: Dialog) -> bool {
+    d.kind is .DeleteToken
+}
+
+pub struct Metrics {
+    pub repos: u64 = 0u64,
+    pub forks: u64 = 0u64,
+    pub behind: u64 = 0u64,
+    pub selected: u64 = 0u64,
+}
+
+pub struct Statusbar {
+    pub token: Option<str> = .None,
+    pub repos: u64 = 0u64,
+    pub forks: u64 = 0u64,
+    pub phase: Option<Phase> = .None,
+    pub progress_text: Option<str> = .None,
+    pub progress_share: f32 = 0.0,
+    pub selected: u64 = 0u64,
+    pub concurrency: u64 = 4u64,
+}
+
+pub fn phase_label(phase: Phase) -> str {
+    match phase {
+        .Check => "检查中",
+        .Sync => "同步中",
+    }
+}
+
+pub enum TokenFormScript {
+    Clear,
+    Fill { name: str, value: str },
+}
+
+pub enum Effect {
+    StartLoad { session: u64, token: str, concurrency: u64 },
+    StartCheck { session: u64, token: str, rows: Vec<RepoRow>, concurrency: u64 },
+    StartSync { session: u64, token: str, rows: Vec<RepoRow>, concurrency: u64 },
+    CopyText(str),
+    OpenUrl(str),
+    FocusSearch,
+    ToastShown(u64),
+    FitColumn(str),
+}
+
+@derive(Copy, Eq, Show)
+pub enum DirtyArea {
+    Page,
+    Settings,
+    Vault,
+    Query,
+    Selection,
+    Rows,
+    Progress,
+    Toast,
+    Dialog,
+    Menu,
+    TokenMenu,
+    TableLayout,
+    Form,
+}
+
+pub struct Session {
+    pub page: Page = .Repos,
+    pub nav_expanded: bool = true,
+    pub vault: Vault = Vault {},
+    pub vault_store: VaultStore = VaultStore {},
+    pub settings: SettingsStore = SettingsStore {},
+    pub repos: Vec<RepoRow> = [],
+    pub view: Vec<u64> = [],
+    pub statuses: std.Map<u64, RepoStatus> = std.Map.new<u64, RepoStatus>(),
+    pub counts: StatusCounts = StatusCounts {},
+    pub sync_selected: Vec<u64> = [],
+    pub detail_id: Option<u64> = .None,
+    pub query: str = "",
+    pub only_forks: bool = true,
+    pub filter: StatusFilter = .All,
+    pub sort: SortOrder = SortOrder {},
+    pub loading: bool = false,
+    pub checking: bool = false,
+    pub syncing: bool = false,
+    pub progress: Option<(Phase, u64, u64)> = .None,
+    pub session: u64 = 0u64,
+    pub editing_token: Option<str> = .None,
+    pub revealed_token: Option<str> = .None,
+    pub dialog: Option<Dialog> = .None,
+    pub table_menu: Option<TableMenu> = .None,
+    pub token_menu_open: bool = false,
+    pub toast: Option<Toast> = .None,
+    pub toast_id: u64 = 0u64,
+    pub last_sync_updated: u64 = 0u64,
+    pub last_sync_latest: u64 = 0u64,
+    pub last_sync_conflict: u64 = 0u64,
+    pub last_sync_failed: u64 = 0u64,
+    pub fixture: bool = false,
+    pub viewport_width: f32 = 0.0,
+    pub table_width: f32 = 0.0,
+    pub table_data: TableData = TableData {},
+    pub table_revision: u64 = 0u64,
+    pub selection_revision: u64 = 0u64,
+    pub scroll_to_row: Option<u64> = .None,
+    pub form_script: Option<TokenFormScript> = .None,
+    pub details_drag: Option<(f32, f32)> = .None,
+    pub dirty: Vec<DirtyArea> = [],
+}
+
+pub fn Session.new(
+    cli: Cli,
+    settings: SettingsStore,
+    vault: Vault,
+    vault_store: VaultStore,
+    vault_warning: Option<str>,
+) -> (Session, Vec<Effect>) {
+    let page: Page = match cli.page {
+        .Some(p) => p,
+        .None => settings.value.start_page,
+    }
+    let s = Session {
+        page,
+        nav_expanded: settings.value.nav_expanded,
+        vault: vault.clone(),
+        vault_store: vault_store.clone(),
+        settings: settings.clone(),
+        repos: [],
+        view: [],
+        statuses: std.Map.new<u64, RepoStatus>(),
+        counts: StatusCounts {},
+        sync_selected: [],
+        detail_id: .None,
+        query: "",
+        only_forks: true,
+        filter: .All,
+        sort: SortOrder {},
+        loading: false,
+        checking: false,
+        syncing: false,
+        progress: .None,
+        session: 0u64,
+        editing_token: .None,
+        revealed_token: .None,
+        dialog: .None,
+        table_menu: .None,
+        token_menu_open: false,
+        toast: .None,
+        toast_id: 0u64,
+        last_sync_updated: 0u64,
+        last_sync_latest: 0u64,
+        last_sync_conflict: 0u64,
+        last_sync_failed: 0u64,
+        fixture: cli.fixture,
+        viewport_width: 0.0,
+        table_width: 0.0,
+        table_data: table_data_empty(),
+        table_revision: 0u64,
+        selection_revision: 0u64,
+        scroll_to_row: .None,
+        form_script: .None,
+        details_drag: .None,
+        dirty: [],
+    }
+    let effects: Vec<Effect> = []
+    match vault_warning {
+        .Some(w) => {
+            effects.append_cloned(s.push_toast(.Error, w))
+        },
+        .None => (),
+    }
+    (s, effects)
+}
+
+pub fn Session.for_tests() -> Session {
+    let settings = settings_store_for_tests(settings_default())
+    let uid: u64 = std.sync.next_unique_id()
+    let vault_store = vault_store_at("/tmp/gfs-session-test-vault-${uid}.dat")
+    let cli = Cli {}
+    let (s, _) = Session.new(cli, settings, Vault {}, vault_store, .None)
+    s
+}
+
+pub fn Session.mark(mut s: Session, area: DirtyArea) {
+    for a in s.dirty {
+        if a == area { return }
+    }
+    s.dirty.push(area)
+}
+
+pub fn Session.take_dirty(mut s: Session) -> Vec<DirtyArea> {
+    let out = s.dirty.clone()
+    s.dirty.clear()
+    out
+}
+
+pub fn Session.take_scroll_target(mut s: Session) -> Option<u64> {
+    let t = s.scroll_to_row.clone()
+    s.scroll_to_row = .None
+    t
+}
+
+pub fn Session.take_form_script(mut s: Session) -> Option<TokenFormScript> {
+    let t = s.form_script.clone()
+    s.form_script = .None
+    t
+}
+
+pub fn Session.set_viewport_width(mut s: Session, width: f32) {
+    let d: f32 = s.viewport_width - width
+    let abs: f32 = if d < 0.0 { -d } else { d }
+    if abs > 0.01 {
+        s.viewport_width = width
+        s.refresh_geometry()
+    }
+}
+
+pub fn Session.refresh_geometry(mut s: Session) {
+    s.table_width = table_area_width(
+        s.viewport_width,
+        s.nav_expanded,
+        s.settings.value.details_shown,
+        s.settings.value.details_width,
+    )
+    s.mark(.Settings)
+    s.mark(.TableLayout)
+}
+
+pub fn Session.table_area_width(s: Session) -> f32 {
+    gfs_core.table_area_width(
+        s.viewport_width,
+        s.nav_expanded,
+        s.settings.value.details_shown,
+        s.settings.value.details_width,
+    )
+}
+
+pub fn Session.table_name_width(s: Session) -> f32 {
+    table_name_width_for(s.settings.value.repo_table, s.table_width)
+}
+
+pub fn Session.segment_style(s: Session) -> SegmentStyle {
+    segment_style_for_width(s.table_width, s.settings.value.font_scale)
+}
+
+pub fn Session.compact_actions(s: Session) -> bool {
+    s.table_width < 980.0 * s.settings.value.font_scale
+}
+
+pub fn Session.metrics(s: Session) -> Metrics {
+    let forks: u64 = 0u64
+    for r in s.repos {
+        if r.fork { forks += 1u64 }
+    }
+    Metrics { repos: s.repos.len(), forks, behind: s.counts.behind, selected: s.sync_selected.len() }
+}
+
+pub fn Session.statusbar(s: Session) -> Statusbar {
+    let phase: Option<Phase> = .None
+    let progress_text: Option<str> = .None
+    let progress_share: f32 = 0.0
+    match s.progress {
+        .Some(p) => {
+            let ph = p.0
+            let done = p.1
+            let total = p.2
+            phase = .Some(ph)
+            progress_text = .Some(match ph {
+                .Check => "检查 ${done}/${total}",
+                .Sync => "同步 ${done}/${total}",
+            })
+            progress_share = if total == 0u64 { 0.0 } else { done.to_f32() / total.to_f32() }
+        },
+        .None => (),
+    }
+    let forks: u64 = 0u64
+    for r in s.repos {
+        if r.fork { forks += 1u64 }
+    }
+    Statusbar {
+        token: match s.active_token_name() { .Some(n) => .Some(n), .None => .None },
+        repos: s.repos.len(),
+        forks,
+        phase,
+        progress_text,
+        progress_share,
+        selected: s.sync_selected.len(),
+        concurrency: s.settings.value.concurrency,
+    }
+}
+
+pub fn Session.clamp_details_width(s: Session, width: f32) -> f32 {
+    gfs_core.clamp_details_width(s.viewport_width, s.nav_expanded, width)
+}
+
+pub fn Session.install_table_data(mut s: Session) needs { std.sys.Clock } {
+    let now: i64 = std.time.wall_ns() / 1_000_000_000i64
+    s.table_data = table_data_new(s.repos.view_of(), s.view.view_of(), s.statuses, now)
+    s.table_revision += 1u64
+    s.selection_revision += 1u64
+    s.mark(.Rows)
+    s.mark(.Selection)
+}
+
+pub fn Session.rebuild_view(mut s: Session) needs { std.sys.Clock } {
+    s.view = visible_indices(s.repos.view_of(), s.statuses, s.query, s.only_forks, s.filter, s.sort)
+    s.counts = status_counts(s.repos.view_of(), s.statuses, s.query, s.only_forks)
+    s.install_table_data()
+}
+
+pub fn Session.active_token_name(s: Session) -> Option<str> {
+    match vault_active(s.vault) {
+        .Some(t) => .Some(t.name.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Session.active_token(s: Session) -> Option<str> {
+    match vault_active(s.vault) {
+        .Some(t) => .Some(t.value.clone()),
+        .None => .None,
+    }
+}
+
+pub fn Session.detail_repo(s: Session) -> Option<RepoRow> {
+    match s.detail_id {
+        .Some(id) => {
+            for r in s.repos {
+                if r.id == id { return .Some(r.clone()) }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+pub fn Session.status_of(s: Session, id: u64) -> Option<RepoStatus> {
+    s.statuses.lookup(id)
+}
+
+pub fn Session.is_sync_selected(s: Session, id: u64) -> bool {
+    vec_u64_contains(s.sync_selected.view_of(), id)
+}
+
+priv fn vec_u64_contains(v: [u64], id: u64) -> bool {
+    for x in v {
+        if x == id { return true }
+    }
+    false
+}
+
+pub fn Session.visible_forks(s: Session) -> Vec<RepoRow> {
+    let out: Vec<RepoRow> = []
+    for vi in s.view {
+        let row = s.repos[vi]
+        if row.fork { out.push(row.clone()) }
+    }
+    out
+}
+
+pub fn Session.sync_targets(s: Session) -> Vec<RepoRow> {
+    let out: Vec<RepoRow> = []
+    for row in s.repos {
+        if row.fork && s.is_sync_selected(row.id) {
+            out.push(row.clone())
+        }
+    }
+    out
+}
+
+pub fn Session.selected_visible_count(s: Session) -> u64 {
+    let count: u64 = 0u64
+    for vi in s.view {
+        let row = s.repos[vi]
+        if row.fork && s.is_sync_selected(row.id) { count += 1u64 }
+    }
+    count
+}
+
+pub fn Session.all_visible_selected(s: Session) -> bool {
+    let total: u64 = 0u64
+    for vi in s.view {
+        if s.repos[vi].fork { total += 1u64 }
+    }
+    total > 0u64 && s.selected_visible_count() == total
+}
+
+pub fn Session.selected_view_index(s: Session) -> Option<u64> {
+    match s.detail_id {
+        .Some(id) => {
+            for i in 0..s.view.len() {
+                let vi = s.view[i]
+                if vi < s.repos.len() && s.repos[vi].id == id {
+                    return .Some(i)
+                }
+            }
+            .None
+        },
+        .None => .None,
+    }
+}
+
+pub fn Session.set_sync_selected(mut s: Session, id: u64, checked: bool) -> Vec<Effect> {
+    if checked {
+        if !s.is_sync_selected(id) { s.sync_selected.push(id) }
+    } else {
+        let kept: Vec<u64> = []
+        for x in s.sync_selected {
+            if x != id { kept.push(x) }
+        }
+        s.sync_selected = kept
+    }
+    s.mark(.Selection)
+    []
+}
+
+pub fn Session.select_all_visible(mut s: Session, checked: bool) -> Vec<Effect> {
+    let ids: Vec<u64> = []
+    for vi in s.view {
+        let row = s.repos[vi]
+        if row.fork { ids.push(row.id) }
+    }
+    for id in ids {
+        if checked {
+            if !s.is_sync_selected(id) { s.sync_selected.push(id) }
+        } else {
+            let kept: Vec<u64> = []
+            for x in s.sync_selected {
+                if x != id { kept.push(x) }
+            }
+            s.sync_selected = kept
+        }
+    }
+    s.mark(.Selection)
+    []
+}
+
+pub fn Session.select_detail(mut s: Session, id: u64) -> Vec<Effect> {
+    let (detail, shown) = toggled_detail(s.detail_id, s.settings.value.details_shown, id)
+    s.detail_id = detail
+    s.settings.value.details_shown = shown
+    s.selection_revision += 1u64
+    s.refresh_geometry()
+    s.mark(.Selection)
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.show_detail(mut s: Session, id: u64) -> Vec<Effect> {
+    let same: bool = match s.detail_id {
+        .Some(d) => d == id,
+        .None => false,
+    }
+    if same && s.settings.value.details_shown { return [] }
+    s.detail_id = .Some(id)
+    s.settings.value.details_shown = true
+    s.selection_revision += 1u64
+    s.refresh_geometry()
+    s.mark(.Selection)
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.move_detail(mut s: Session, delta: i64) -> Vec<Effect> {
+    let idx: Option<u64> = s.detail_step(delta)
+    match idx {
+        .Some(i) => s.set_detail_index(i),
+        .None => [],
+    }
+}
+
+pub fn Session.select_detail_edge(mut s: Session, last: bool) -> Vec<Effect> {
+    if s.view.len() == 0u64 { return [] }
+    let idx: u64 = if last { s.view.len() - 1u64 } else { 0u64 }
+    s.set_detail_index(idx)
+}
+
+pub fn Session.detail_step(s: Session, delta: i64) -> Option<u64> {
+    step_index(s.selected_view_index(), s.view.len(), delta)
+}
+
+pub fn Session.set_detail_index(mut s: Session, index: u64) -> Vec<Effect> {
+    if index >= s.view.len() { return [] }
+    let row_index = s.view[index]
+    if row_index >= s.repos.len() { return [] }
+    let row = s.repos[row_index].clone()
+    s.detail_id = .Some(row.id)
+    let was_shown = s.settings.value.details_shown
+    s.settings.value.details_shown = true
+    if !was_shown { s.refresh_geometry() }
+    s.selection_revision += 1u64
+    s.scroll_to_row = .Some(index)
+    s.mark(.Selection)
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.set_filter(mut s: Session, filter: StatusFilter) -> Vec<Effect> needs { std.sys.Clock } {
+    s.filter = filter.clone()
+    s.rebuild_view()
+    []
+}
+
+pub fn Session.set_only_forks(mut s: Session, only_forks: bool) -> Vec<Effect> needs { std.sys.Clock } {
+    s.only_forks = only_forks
+    s.rebuild_view()
+    []
+}
+
+pub fn Session.set_sort(mut s: Session, key: SortKey, descending: bool) -> Vec<Effect> needs { std.sys.Clock } {
+    s.sort = SortOrder { key: key.clone(), descending }
+    s.rebuild_view()
+    []
+}
+
+pub fn Session.set_query(mut s: Session, query: str) -> Vec<Effect> needs { std.sys.Clock } {
+    if s.query == query { return [] }
+    s.query = query.clone()
+    s.rebuild_view()
+    s.mark(.Query)
+    []
+}
+
+pub fn Session.set_page(mut s: Session, page: Page) -> Vec<Effect> needs { std.sys.Fs } {
+    s.page = page.clone()
+    s.settings.value.start_page = page.clone()
+    let _ = settings_store_save(s.settings)
+    s.mark(.Page)
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.toggle_nav(mut s: Session) -> Vec<Effect> needs { std.sys.Fs } {
+    s.nav_expanded = !s.nav_expanded
+    s.settings.value.nav_expanded = s.nav_expanded
+    let _ = settings_store_save(s.settings)
+    s.refresh_geometry()
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.toggle_details(mut s: Session) -> Vec<Effect> needs { std.sys.Fs } {
+    s.settings.value.details_shown = !s.settings.value.details_shown
+    let _ = settings_store_save(s.settings)
+    s.refresh_geometry()
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.begin_details_drag(mut s: Session, x: f32) -> Vec<Effect> {
+    s.details_drag = .Some((x, s.settings.value.details_width))
+    []
+}
+
+pub fn Session.drag_details(mut s: Session, x: f32) -> Vec<Effect> {
+    match s.details_drag {
+        .None => [],
+        .Some(d) => {
+            let origin = d.0
+            let start = d.1
+            let width = s.clamp_details_width(start - (x - origin))
+            let diff: f32 = width - s.settings.value.details_width
+            let abs: f32 = if diff < 0.0 { -diff } else { diff }
+            if abs >= 0.5 {
+                s.settings.value.details_width = width
+                s.mark(.Settings)
+            }
+            []
+        },
+    }
+}
+
+pub fn Session.end_details_drag(mut s: Session) -> Vec<Effect> needs { std.sys.Fs } {
+    let was: bool = match s.details_drag {
+        .Some(_) => true,
+        .None => false,
+    }
+    s.details_drag = .None
+    if was {
+        let _ = settings_store_save(s.settings)
+        s.refresh_geometry()
+        s.mark(.Settings)
+        s.mark(.TableLayout)
+        s.mark(.Selection)
+    }
+    []
+}
+
+pub fn Session.reset_details_width(mut s: Session) -> Vec<Effect> needs { std.sys.Fs } {
+    s.settings.value.details_width = 348.0
+    let _ = settings_store_save(s.settings)
+    s.refresh_geometry()
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.set_table_layout(mut s: Session, layout: TableLayout) -> Vec<Effect> needs { std.sys.Fs } {
+    s.settings.value.repo_table = layout.clone()
+    let _ = settings_store_save(s.settings)
+    s.refresh_geometry()
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.toggle_repo_column(mut s: Session, key: str) -> Vec<Effect> needs { std.sys.Fs } {
+    if key == "name" { return [] }
+    let hidden: Vec<str> = []
+    let was_hidden: bool = vec_str_contains(s.settings.value.repo_table.hidden.view_of(), key)
+    for h in s.settings.value.repo_table.hidden {
+        if h != key { hidden.push(h.clone()) }
+    }
+    if !was_hidden { hidden.push(key.clone()) }
+    s.settings.value.repo_table.hidden = hidden
+    let _ = settings_store_save(s.settings)
+    s.refresh_geometry()
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.toggle_repo_full_width(mut s: Session) -> Vec<Effect> needs { std.sys.Fs } {
+    s.settings.value.repo_table.full_width = !s.settings.value.repo_table.full_width
+    let _ = settings_store_save(s.settings)
+    s.refresh_geometry()
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.reset_repo_columns(mut s: Session) -> Vec<Effect> needs { std.sys.Fs } {
+    s.settings.value.repo_table = table_layout_default()
+    let _ = settings_store_save(s.settings)
+    s.refresh_geometry()
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.set_repo_auto_width(mut s: Session, value: bool) -> Vec<Effect> needs { std.sys.Fs } {
+    s.settings.value.repo_table.auto_width = value
+    let _ = settings_store_save(s.settings)
+    s.refresh_geometry()
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.apply_column_widths(mut s: Session, widths: [(str, f32)]) -> Vec<Effect> needs { std.sys.Fs } {
+    let name_width = s.table_name_width()
+    for i in 0..widths.len() {
+        let key = widths[i].0
+        let width = widths[i].1
+        if key == "select" || !f32_is_finite(width) { continue }
+        let clamped = clamp_f32(width, min_width(key), max_width(key))
+        let current: f32 = if key == "name" {
+            name_width
+        } else {
+            match layout_width(s.settings.value.repo_table, key) {
+                .Some(w) => w,
+                .None => default_width(key),
+            }
+        }
+        let diff: f32 = current - clamped
+        let abs: f32 = if diff < 0.0 { -diff } else { diff }
+        if key != "name" || abs > 0.5 {
+            set_layout_width(mut s.settings.value.repo_table.widths, key, clamped)
+        }
+    }
+    let _ = settings_store_save(s.settings)
+    s.refresh_geometry()
+    s.mark(.Settings)
+    []
+}
+
+priv fn set_layout_width(mut widths: Vec<(str, f32)>, key: str, value: f32) {
+    for i in 0..widths.len() {
+        if widths[i].0 == key {
+            widths[i].1 = value
+            return
+        }
+    }
+    widths.push((key.clone(), value))
+}
+
+pub fn Session.set_column_order(mut s: Session, visible_movable: [str]) -> Vec<Effect> needs { std.sys.Fs } {
+    let order = reordered_order(s.settings.value.repo_table, visible_movable)
+    s.settings.value.repo_table.order = order
+    let _ = settings_store_save(s.settings)
+    s.refresh_geometry()
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.open_repo_header_menu(mut s: Session, key: str, x: f32, y: f32) -> Vec<Effect> {
+    let items = header_items(s, key)
+    s.table_menu = .Some(TableMenu { items, x, y, open_sub: .None })
+    s.mark(.Menu)
+    []
+}
+
+pub fn Session.toggle_token_menu(mut s: Session) -> Vec<Effect> {
+    s.token_menu_open = !s.token_menu_open
+    s.mark(.TokenMenu)
+    []
+}
+
+pub fn Session.close_token_menu(mut s: Session) -> Vec<Effect> {
+    if s.token_menu_open {
+        s.token_menu_open = false
+        s.mark(.TokenMenu)
+    }
+    []
+}
+
+pub fn Session.open_repo_row_menu(mut s: Session, row_ix: u64, column: Option<str>, x: f32, y: f32) -> Vec<Effect> needs { std.sys.Clock } {
+    if row_ix >= s.view.len() { return [] }
+    let index = s.view[row_ix]
+    if index >= s.repos.len() { return [] }
+    let row = s.repos[index].clone()
+    let status: Option<RepoStatus> = s.statuses.lookup(row.id)
+    let effects = s.show_detail(row.id)
+    let now: i64 = std.time.wall_ns() / 1_000_000_000i64
+    let items = row_items(s, row, column, status, now)
+    s.table_menu = .Some(TableMenu { items, x, y, open_sub: .None })
+    s.mark(.Menu)
+    effects
+}
+
+pub fn Session.close_table_menu(mut s: Session) -> Vec<Effect> {
+    let had: bool = match s.table_menu {
+        .Some(_) => true,
+        .None => false,
+    }
+    s.table_menu = .None
+    if had { s.mark(.Menu) }
+    []
+}
+
+pub fn Session.table_menu_hover(mut s: Session, index: u64, sub: bool) -> Vec<Effect> {
+    if sub { return [] }
+    let children: bool = match s.table_menu {
+        .Some(menu) => {
+            if index < menu.items.len() {
+                menu.items[index].children.len() > 0u64
+            } else {
+                false
+            }
+        },
+        .None => false,
+    }
+    let next: Option<u64> = if children { .Some(index) } else { .None }
+    let has_menu: bool = match s.table_menu { .Some(_) => true, .None => false }
+    if has_menu {
+        let m = match s.table_menu { .Some(x) => x.clone(), .None => TableMenu {} }
+        let same: bool = match m.open_sub {
+            .Some(o) => match next { .Some(n) => o == n, .None => false },
+            .None => next.is_none(),
+        }
+        if !same {
+            m.open_sub = next
+            s.table_menu = .Some(m)
+            s.mark(.Menu)
+        }
+    }
+    []
+}
+
+pub fn Session.table_menu_click(mut s: Session, index: u64, sub: bool) -> Vec<Effect> needs { std.sys.Fs, std.sys.Clock } {
+    let has_menu: bool = match s.table_menu { .Some(_) => true, .None => false }
+    if !has_menu { return [] }
+    // 取出菜单项状态。
+    let disabled: bool = false
+    let separator: bool = false
+    let has_children: bool = false
+    let action: Option<TableMenuAction> = .None
+    match s.table_menu {
+        .Some(menu) => {
+            if sub {
+                match menu.open_sub {
+                    .Some(open_ix) => {
+                        if open_ix < menu.items.len() && index < menu.items[open_ix].children.len() {
+                            let it = menu.items[open_ix].children[index].clone()
+                            disabled = it.disabled
+                            separator = it.separator
+                            has_children = it.children.len() > 0u64
+                            action = it.action.clone()
+                        } else {
+                            return []
+                        }
+                    },
+                    .None => return [],
+                }
+            } else {
+                if index >= menu.items.len() { return [] }
+                let it = menu.items[index].clone()
+                disabled = it.disabled
+                separator = it.separator
+                has_children = it.children.len() > 0u64
+                action = it.action.clone()
+            }
+        },
+        .None => return [],
+    }
+    if disabled || separator { return [] }
+    if !sub && has_children {
+        let m = match s.table_menu { .Some(x) => x.clone(), .None => TableMenu {} }
+        m.open_sub = .Some(index)
+        s.table_menu = .Some(m)
+        s.mark(.Menu)
+        return []
+    }
+    s.table_menu = .None
+    s.mark(.Menu)
+    match action {
+        .Some(a) => s.run_table_menu_action(a.clone()),
+        .None => [],
+    }
+}
+
+pub fn Session.run_table_menu_action(mut s: Session, action: TableMenuAction) -> Vec<Effect> needs { std.sys.Fs, std.sys.Clock } {
+    match action {
+        .ShowDetail(id) => s.show_detail(id),
+        .OpenUrl(url) => [Effect.OpenUrl(url.clone())],
+        .Copy(text) => {
+            let effects: Vec<Effect> = [Effect.CopyText(text.clone())]
+            effects.append_cloned(s.push_toast(.Info, "已复制到剪贴板"))
+            effects
+        },
+        .Check(id) => s.check_single(id),
+        .ToggleSync { id, checked } => s.set_sync_selected(id, checked),
+        .Sync(id) => s.sync_single(id),
+        .SelectAll(checked) => s.select_all_visible(checked),
+        .Sort { key, descending } => s.set_sort(key.clone(), descending),
+        .ToggleColumn(key) => s.toggle_repo_column(key.clone()),
+        .FitColumn(key) => [Effect.FitColumn(key.clone())],
+        .SetAutoWidth(value) => s.set_repo_auto_width(value),
+        .ToggleFullWidth => s.toggle_repo_full_width(),
+        .ResetColumns => s.reset_repo_columns(),
+    }
+}
+
+pub fn Session.set_theme(mut s: Session, theme: ThemePref) -> Vec<Effect> needs { std.sys.Fs } {
+    s.settings.value.theme = theme.clone()
+    let _ = settings_store_save(s.settings)
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.set_skin(mut s: Session, skin: SkinPref) -> Vec<Effect> needs { std.sys.Fs } {
+    s.settings.value.skin = skin.clone()
+    let _ = settings_store_save(s.settings)
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.set_font_scale(mut s: Session, scale: f32) -> Vec<Effect> needs { std.sys.Fs } {
+    s.settings.value.font_scale = clamp_f32(scale, 0.8, 1.5)
+    let _ = settings_store_save(s.settings)
+    s.mark(.Settings)
+    s.mark(.TableLayout)
+    []
+}
+
+pub fn Session.set_concurrency(mut s: Session, amount: u64) -> Vec<Effect> needs { std.sys.Fs } {
+    let clamped: u64 = if amount < 2u64 { 2u64 } else if amount > 8u64 { 8u64 } else { amount }
+    s.settings.value.concurrency = clamped
+    let _ = settings_store_save(s.settings)
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.set_open_browser(mut s: Session, browser: Option<str>) -> Vec<Effect> needs { std.sys.Fs } {
+    s.settings.value.open_browser = match browser { .Some(b) => .Some(b.clone()), .None => .None }
+    let _ = settings_store_save(s.settings)
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.clear_search(mut s: Session) -> Vec<Effect> needs { std.sys.Clock } {
+    s.query = ""
+    s.rebuild_view()
+    s.mark(.Query)
+    []
+}
+
+pub fn Session.load_repos(mut s: Session) -> Vec<Effect> needs { std.sys.Clock, std.sys.Fs } {
+    let effects: Vec<Effect> = []
+    let token: str = match s.active_token() {
+        .Some(t) => t,
+        .None => {
+            effects.append_cloned(s.set_page(.Tokens))
+            effects.append_cloned(s.push_toast(.Error, "请先添加并选择一个 Token"))
+            return effects
+        },
+    }
+    s.session = s.session + 1u64
+    s.loading = true
+    s.checking = false
+    s.syncing = false
+    s.progress = .None
+    s.repos = []
+    s.view = []
+    s.statuses = std.Map.new<u64, RepoStatus>()
+    s.sync_selected = []
+    s.detail_id = .None
+    s.counts = StatusCounts {}
+    s.install_table_data()
+    s.mark(.Progress)
+    effects.push(Effect.StartLoad { session: s.session, token, concurrency: s.settings.value.concurrency })
+    effects
+}
+
+pub fn Session.check_status(mut s: Session) -> Vec<Effect> needs { std.sys.Clock } {
+    let effects: Vec<Effect> = []
+    if s.checking || s.syncing { return effects }
+    let token: str = match s.active_token() {
+        .Some(t) => t,
+        .None => {
+            effects.append_cloned(s.push_toast(.Error, "请先选择一个 Token"))
+            return effects
+        },
+    }
+    let targets = s.visible_forks()
+    if targets.len() == 0u64 {
+        effects.append_cloned(s.push_toast(.Info, "当前列表没有可检查的 Fork"))
+        return effects
+    }
+    if s.fixture {
+        for i in 0..targets.len() {
+            s.statuses.insert(targets[i].id, fixture_sample_status(i))
+        }
+        s.checking = false
+        s.progress = .None
+        s.rebuild_view()
+        s.mark(.Progress)
+        effects.append_cloned(s.push_toast(.Info, "检查完成：${targets.len()} 个 Fork（fixture 模拟）"))
+        return effects
+    }
+    s.session = s.session + 1u64
+    s.checking = true
+    s.progress = .Some((.Check, 0u64, targets.len()))
+    for r in targets {
+        s.statuses.insert(r.id, status_checking())
+    }
+    s.install_table_data()
+    s.mark(.Progress)
+    effects.push(Effect.StartCheck {
+        session: s.session,
+        token,
+        rows: targets,
+        concurrency: s.settings.value.concurrency,
+    })
+    effects
+}
+
+pub fn Session.check_single(mut s: Session, id: u64) -> Vec<Effect> needs { std.sys.Clock } {
+    let effects: Vec<Effect> = []
+    if s.checking || s.syncing { return effects }
+    let token: str = match s.active_token() {
+        .Some(t) => t,
+        .None => {
+            effects.append_cloned(s.push_toast(.Error, "请先选择一个 Token"))
+            return effects
+        },
+    }
+    let row: Option<RepoRow> = {
+        let found: Option<RepoRow> = .None
+        for r in s.repos {
+            if r.id == id { found = .Some(r.clone()) }
+        }
+        found
+    }
+    let .Some(target) = row else { return effects }
+    if s.fixture {
+        s.statuses.insert(id, fixture_sample_status(id))
+        s.rebuild_view()
+        return effects
+    }
+    s.session = s.session + 1u64
+    s.checking = true
+    s.progress = .Some((.Check, 0u64, 1u64))
+    s.statuses.insert(id, status_checking())
+    s.install_table_data()
+    s.mark(.Progress)
+    let rows: Vec<RepoRow> = [target]
+    effects.push(Effect.StartCheck { session: s.session, token, rows, concurrency: 1u64 })
+    effects
+}
+
+pub fn Session.sync_single(mut s: Session, id: u64) -> Vec<Effect> needs { std.sys.Clock } {
+    if !s.is_sync_selected(id) {
+        s.sync_selected.push(id)
+        s.mark(.Selection)
+    }
+    s.request_sync()
+}
+
+pub fn Session.request_sync(mut s: Session) -> Vec<Effect> {
+    let targets = s.sync_targets()
+    if targets.len() == 0u64 {
+        return s.push_toast(.Info, "请先勾选要同步的 Fork")
+    }
+    s.dialog = .Some(Dialog { kind: DialogKind.SyncConfirm, count: targets.len() })
+    s.mark(.Dialog)
+    []
+}
+
+pub fn Session.confirm_sync(mut s: Session) -> Vec<Effect> needs { std.sys.Clock } {
+    let effects: Vec<Effect> = []
+    let token: str = match s.active_token() {
+        .Some(t) => t,
+        .None => {
+            effects.append_cloned(s.push_toast(.Error, "请先选择一个 Token"))
+            return effects
+        },
+    }
+    let targets = s.sync_targets()
+    if targets.len() == 0u64 {
+        s.dialog = .None
+        s.mark(.Dialog)
+        return effects
+    }
+    s.dialog = .None
+    s.mark(.Dialog)
+    if s.fixture {
+        let updated: u64 = 0u64
+        let latest: u64 = 0u64
+        let conflict: u64 = 0u64
+        let failed: u64 = 0u64
+        for i in 0..targets.len() {
+            let m: u64 = i % 6u64
+            let status: RepoStatus = if m == 0u64 {
+                conflict += 1u64
+                status_problem("冲突，需手动处理", "该 Fork 与上游存在合并冲突，GitHub 无法自动合并。")
+            } else if m == 1u64 {
+                failed += 1u64
+                status_problem("同步失败", "示例错误：无法访问上游仓库。")
+            } else if m == 2u64 {
+                latest += 1u64
+                status_latest()
+            } else {
+                updated += 1u64
+                status_synced("已同步")
+            }
+            s.statuses.insert(targets[i].id, status)
+        }
+        s.last_sync_updated = updated
+        s.last_sync_latest = latest
+        s.last_sync_conflict = conflict
+        s.last_sync_failed = failed
+        s.syncing = false
+        s.progress = .None
+        s.rebuild_view()
+        s.mark(.Progress)
+        effects.append_cloned(s.push_toast(.Info, "同步完成：${updated} 个已更新，${latest} 个本来最新，${conflict} 个冲突，${failed} 个失败（fixture 模拟）"))
+        return effects
+    }
+    s.session = s.session + 1u64
+    s.syncing = true
+    s.last_sync_updated = 0u64
+    s.last_sync_latest = 0u64
+    s.last_sync_conflict = 0u64
+    s.last_sync_failed = 0u64
+    s.progress = .Some((.Sync, 0u64, targets.len()))
+    for r in targets {
+        s.statuses.insert(r.id, status_syncing())
+    }
+    s.install_table_data()
+    s.mark(.Progress)
+    effects.push(Effect.StartSync {
+        session: s.session,
+        token,
+        rows: targets,
+        concurrency: s.settings.value.concurrency,
+    })
+    effects
+}
+
+pub fn Session.apply_events(mut s: Session, events: Vec<AppEvent>) -> Vec<Effect> needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let effects: Vec<Effect> = []
+    let view_dirty: bool = false
+    let table_dirty: bool = false
+    let evs = events.clone()
+    for ev in move evs {
+        match move ev {
+            .Loaded { session, repos } => {
+                if session != s.session { continue }
+                s.repos = repos
+                s.statuses = std.Map.new<u64, RepoStatus>()
+                s.sync_selected = []
+                s.detail_id = .None
+                s.loading = false
+                s.progress = .None
+                view_dirty = true
+                s.mark(.Progress)
+                let forks: u64 = 0u64
+                for r in s.repos {
+                    if r.fork { forks += 1u64 }
+                }
+                effects.append_cloned(s.push_toast(.Success, "已加载 ${s.repos.len()} 个仓库，其中 ${forks} 个是 Fork"))
+            },
+            .LoadFailed { session, error } => {
+                if session != s.session { continue }
+                s.loading = false
+                s.progress = .None
+                effects.append_cloned(s.push_toast(.Error, "加载失败：${error.message}"))
+                let secret: str = match s.active_token() { .Some(t) => t, .None => "" }
+                log_append("WARN", "gfs-core", "load repositories failed: ${api_error_display(error)}", secret)
+                s.mark(.Progress)
+            },
+            .Status { session, id, status } => {
+                if session != s.session { continue }
+                s.statuses.insert(id, status)
+                view_dirty = true
+                table_dirty = true
+            },
+            .Progress { session, phase, done, total } => {
+                if session == s.session {
+                    s.progress = .Some((phase, done, total))
+                    s.mark(.Progress)
+                }
+            },
+            .CheckFinished { session, total } => {
+                if session != s.session { continue }
+                s.checking = false
+                s.progress = .None
+                let behind: u64 = 0u64
+                for k in s.statuses.keys() {
+                    match s.statuses.lookup(k) {
+                        .Some(st) => {
+                            if st.kind is .Behind { behind += 1u64 }
+                        },
+                        .None => (),
+                    }
+                }
+                effects.append_cloned(s.push_toast(.Info, "检查完成：${total} 个 Fork 中 ${behind} 个落后于上游"))
+                s.mark(.Progress)
+            },
+            .SyncResult { session, id, outcome } => {
+                if session != s.session { continue }
+                let status: RepoStatus = match outcome {
+                    .Updated { text } => {
+                        s.last_sync_updated += 1u64
+                        status_synced(text)
+                    },
+                    .Latest => {
+                        s.last_sync_latest += 1u64
+                        status_latest()
+                    },
+                    .Conflict => {
+                        s.last_sync_conflict += 1u64
+                        status_problem("冲突，需手动处理", "该 Fork 与上游存在合并冲突，GitHub 无法自动合并。请打开仓库网页手动解决冲突后再尝试同步。")
+                    },
+                    .Failed { error } => {
+                        s.last_sync_failed += 1u64
+                        status_problem("同步失败", api_error_display(error))
+                    },
+                }
+                s.statuses.insert(id, status)
+                view_dirty = true
+                table_dirty = true
+            },
+            .SyncFinished { session } => {
+                if session != s.session { continue }
+                s.syncing = false
+                s.progress = .None
+                let u = s.last_sync_updated
+                let l = s.last_sync_latest
+                let c = s.last_sync_conflict
+                let f = s.last_sync_failed
+                effects.append_cloned(s.push_toast(.Info, "同步完成：${u} 个已更新，${l} 个本来最新，${c} 个冲突，${f} 个失败"))
+                s.mark(.Progress)
+            },
+        }
+    }
+    if view_dirty {
+        s.rebuild_view()
+    } else if table_dirty {
+        s.install_table_data()
+    }
+    effects
+}
+
+pub fn Session.push_toast(mut s: Session, kind: ToastKind, text: str) -> Vec<Effect> {
+    s.toast_id += 1u64
+    let id = s.toast_id
+    s.toast = .Some(Toast { id, kind: kind.clone(), text: text.clone() })
+    s.mark(.Toast)
+    [Effect.ToastShown(id)]
+}
+
+pub fn Session.clear_toast(mut s: Session, id: u64) -> Vec<Effect> {
+    match s.toast {
+        .Some(t) => {
+            if t.id == id {
+                s.toast = .None
+                s.mark(.Toast)
+            }
+        },
+        .None => (),
+    }
+    []
+}
+
+pub fn Session.save_token(mut s: Session, name_in: str, value_in: str) -> Vec<Effect> needs { Cipher, std.sys.Fs, std.sys.Clock } {
+    let effects: Vec<Effect> = []
+    let name = name_in.trim()
+    let value = value_in.trim()
+    if name.is_empty() || value.is_empty() {
+        effects.append_cloned(s.push_toast(.Error, "Token 名称和值都不能为空"))
+        return effects
+    }
+    let editing = s.editing_token.clone()
+    s.editing_token = .None
+    let edited_active: bool = match editing {
+        .Some(id) => match s.vault.active_id {
+            .Some(a) => a == id,
+            .None => false,
+        },
+        .None => false,
+    }
+    match editing {
+        .Some(id) => {
+            for i in 0..s.vault.tokens.len() {
+                if s.vault.tokens[i].id == id {
+                    s.vault.tokens[i].name = name.clone()
+                    s.vault.tokens[i].value = value.clone()
+                }
+            }
+        },
+        .None => {
+            let now_ns: i64 = std.time.wall_ns()
+            let _ = vault_add(mut s.vault, now_ns, name.clone(), value.clone())
+        },
+    }
+    match vault_store_save(s.vault_store, s.vault) {
+        .Some(err) => {
+            effects.append_cloned(s.push_toast(.Error, "Token 保存失败：${err}"))
+            return effects
+        },
+        .None => (),
+    }
+    s.form_script = .Some(TokenFormScript.Clear)
+    s.mark(.Form)
+    s.mark(.Vault)
+    effects.append_cloned(s.push_toast(.Success, "Token 已保存"))
+    if edited_active {
+        effects.append_cloned(s.load_repos())
+    }
+    effects
+}
+
+pub fn Session.begin_edit_token(mut s: Session, id: str) -> Vec<Effect> {
+    for t in s.vault.tokens {
+        if t.id == id {
+            let name = t.name.clone()
+            let value = t.value.clone()
+            s.editing_token = .Some(id.clone())
+            s.form_script = .Some(TokenFormScript.Fill { name, value })
+            s.mark(.Form)
+            return []
+        }
+    }
+    []
+}
+
+pub fn Session.cancel_edit_token(mut s: Session) -> Vec<Effect> {
+    s.editing_token = .None
+    s.form_script = .Some(TokenFormScript.Clear)
+    s.mark(.Form)
+    []
+}
+
+pub fn Session.activate_token(mut s: Session, id: str) -> Vec<Effect> needs { Cipher, std.sys.Fs, std.sys.Clock } {
+    let is_active: bool = match s.vault.active_id {
+        .Some(a) => a == id,
+        .None => false,
+    }
+    if is_active { return s.close_token_menu() }
+    s.token_menu_open = false
+    s.mark(.TokenMenu)
+    vault_set_active(mut s.vault, id)
+    match vault_store_save(s.vault_store, s.vault) {
+        .Some(err) => return s.push_toast(.Error, "Token 保存失败：${err}"),
+        .None => (),
+    }
+    s.mark(.Vault)
+    s.load_repos()
+}
+
+pub fn Session.delete_token(mut s: Session, id: str) -> Vec<Effect> needs { Cipher, std.sys.Fs, std.sys.Clock } {
+    let effects: Vec<Effect> = []
+    let was_active: bool = match s.vault.active_id {
+        .Some(a) => a == id,
+        .None => false,
+    }
+    vault_remove(mut s.vault, id)
+    match vault_store_save(s.vault_store, s.vault) {
+        .Some(err) => {
+            effects.append_cloned(s.push_toast(.Error, "Token 保存失败：${err}"))
+            return effects
+        },
+        .None => (),
+    }
+    s.dialog = .None
+    s.mark(.Dialog)
+    s.mark(.Vault)
+    effects.append_cloned(s.push_toast(.Info, "Token 已删除"))
+    if was_active {
+        s.repos = []
+        s.view = []
+        s.statuses = std.Map.new<u64, RepoStatus>()
+        s.sync_selected = []
+        s.detail_id = .None
+        s.counts = StatusCounts {}
+        s.install_table_data()
+        if s.active_token().is_some() {
+            effects.append_cloned(s.load_repos())
+        } else {
+            effects.append_cloned(s.set_page(.Tokens))
+        }
+    }
+    effects
+}
+
+pub fn Session.open_delete_token(mut s: Session, id: str) -> Vec<Effect> {
+    let name: str = {
+        let found = ""
+        for t in s.vault.tokens {
+            if t.id == id { found = t.name.clone() }
+        }
+        found
+    }
+    s.dialog = .Some(Dialog { kind: DialogKind.DeleteToken { id: id.clone(), name }, count: 0u64 })
+    s.mark(.Dialog)
+    []
+}
+
+pub fn Session.confirm_dialog(mut s: Session) -> Vec<Effect> needs { Cipher, std.sys.Fs, std.sys.Clock } {
+    let d = s.dialog.clone()
+    let .Some(dialog) = d else { return [] }
+    s.dialog = .None
+    s.mark(.Dialog)
+    match dialog.kind.clone() {
+        .SyncConfirm => s.confirm_sync(),
+        .DeleteToken { id, .. } => s.delete_token(id),
+    }
+}
+
+pub fn Session.close_dialog(mut s: Session) -> Vec<Effect> {
+    s.dialog = .None
+    s.mark(.Dialog)
+    []
+}
+
+pub fn Session.toggle_revealed_token(mut s: Session, id: str) -> Vec<Effect> {
+    let same: bool = match s.revealed_token {
+        .Some(r) => r == id,
+        .None => false,
+    }
+    s.revealed_token = if same { .None } else { .Some(id.clone()) }
+    s.mark(.Form)
+    []
+}
+
+pub fn Session.copy_detail(mut s: Session, details: bool) -> Vec<Effect> {
+    let row: RepoRow = match s.detail_repo() {
+        .Some(r) => r,
+        .None => return [],
+    }
+    let text: str = if details {
+        repo_details_text(row, s.status_of(row.id))
+    } else {
+        row.full_name.clone()
+    }
+    let effects: Vec<Effect> = [Effect.CopyText(text)]
+    let msg: str = if details { "已复制仓库详情" } else { "已复制仓库名称" }
+    effects.append_cloned(s.push_toast(.Info, msg))
+    effects
+}
+
+pub fn Session.toggle_detail_sync(mut s: Session) -> Vec<Effect> {
+    match s.detail_id {
+        .Some(id) => {
+            let checked = !s.is_sync_selected(id)
+            s.set_sync_selected(id, checked)
+        },
+        .None => [],
+    }
+}
+
+pub fn Session.set_window_bounds(mut s: Session, bounds: SavedWindow) -> Vec<Effect> {
+    s.settings.value.window = .Some(bounds)
+    s.mark(.Settings)
+    []
+}
+
+pub fn Session.save_settings(s: Session) needs { std.sys.Fs } {
+    let _ = settings_store_save(s.settings)
+}
+
+pub fn Session.install_fixture(mut s: Session) -> Vec<Effect> needs { std.sys.Clock } {
+    let effects: Vec<Effect> = []
+    let now: i64 = std.time.wall_ns() / 1_000_000_000i64
+    s.repos = fixture_rows(500u64, now)
+    s.statuses = fixture_statuses(s.repos.view_of())
+    s.sync_selected = []
+    let picked: u64 = 0u64
+    for r in s.repos {
+        if r.fork && picked < 3u64 {
+            s.sync_selected.push(r.id)
+            picked += 1u64
+        }
+    }
+    s.detail_id = .None
+    for r in s.repos {
+        if r.fork {
+            s.detail_id = .Some(r.id)
+            break
+        }
+    }
+    if s.vault.tokens.len() == 0u64 {
+        let id = "fixture-token"
+        s.vault.tokens.push(TokenEntry { id: id.clone(), name: "演示 Token", value: "ghp_demo1234567890abcdef" })
+        s.vault.active_id = .Some(id)
+        s.mark(.Vault)
+    }
+    s.rebuild_view()
+    effects.append_cloned(s.push_toast(.Info, "已加载 500 条模拟仓库（fixture 模式）"))
+    effects
+}

@@ -1,0 +1,164 @@
+namespace gfs_desktop;
+
+priv const GITHUB_API_ORIGIN: str = "https://api.github.com"
+
+/// 仅允许 `https://api.github.com` 下的绝对路径（禁止 `//` 开头，杜绝协议相对 URL 或跨域携带 Bearer Token）。
+priv fn api_url_for(path: str) -> str fails { gfs_core.GfsHttpError } {
+    if !path.starts_with("/") || path.starts_with("//") {
+        fail gfs_core.GfsHttpError { kind: .Other, detail: "拒绝非 api.github.com 的请求路径" }
+    }
+    "${GITHUB_API_ORIGIN}${path}"
+}
+
+priv fn build_client_request(req: gfs_core.GfsHttpReq) -> http.ClientRequest fails { gfs_core.GfsHttpError } {
+    let url = api_url_for(req.path)?
+    let base: http.ClientRequest = match req.method {
+        .Get => http.ClientRequest.get(url),
+        .Post => http.ClientRequest.post(url),
+    }
+    let total_ms: u64 = if req.timeout_ms > 0u64 { req.timeout_ms } else { 30_000u64 }
+    let timeout = http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: 30_000u64,
+        total_ms,
+        idle_ms: 30_000u64,
+    }
+    let with_body: http.ClientRequest = if req.method is .Post && !req.body.is_empty() {
+        base.with_json_body(req.body)
+    } else {
+        base
+    }
+    // 请求头值可能包含用户粘贴的 Token：任何构造失败都不把原值写进错误信息。
+    let built: Result<http.ClientRequest, gfs_core.GfsHttpError> = try {
+        let r = with_body
+            .with_header("Accept", "application/vnd.github+json")?
+            .with_header("X-GitHub-Api-Version", "2022-11-28")?
+            .with_header("User-Agent", "github-fork-sync-blood/0.1")?
+        let r2: http.ClientRequest = if !req.token.is_empty() {
+            r.with_header("Authorization", "Bearer ${req.token}")?
+        } else {
+            r
+        }
+        let r3: http.ClientRequest = if !req.etag.is_empty() {
+            r2.with_header("If-None-Match", req.etag)?
+        } else {
+            r2
+        }
+        let r4: http.ClientRequest = if !req.body.is_empty() {
+            r3.with_header("Content-Type", "application/json")?
+        } else {
+            r3
+        }
+        .Ok(r4.with_timeout(timeout))
+    } catch {
+        _ => .Err(gfs_core.GfsHttpError { kind: .Other, detail: "请求头或参数校验失败" })
+    }
+    built?
+}
+
+/// 从响应头中挑出业务与限流诊断所需字段（保持原值）。
+fn collect_gfs_headers(h: http.ClientHeaders) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for name in [
+        "etag",
+        "x-ratelimit-limit",
+        "x-ratelimit-remaining",
+        "x-ratelimit-reset",
+        "retry-after",
+        "x-github-request-id",
+        "content-type",
+    ] {
+        match h.get(name) {
+            .Some(v) => out.push((name.clone(), v)),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn resp_to_gfs(r: http.ClientResponse) -> gfs_core.GfsHttpResp {
+    gfs_core.GfsHttpResp { status: r.status, headers: collect_gfs_headers(r.headers), body: r.body.clone() }
+}
+
+fn timeout_phase_str(p: http.TimeoutPhase) -> str {
+    match p {
+        .Connect => "连接阶段",
+        .Header => "响应头阶段",
+        .Idle => "读取空闲阶段",
+        .Total => "总时长阶段",
+    }
+}
+
+fn request_err_to_gfs(kind: http.RequestError) -> gfs_core.GfsHttpError {
+    match kind {
+        .Timeout { phase } => gfs_core.GfsHttpError { kind: .Timeout, detail: "请求超时（${timeout_phase_str(phase)}）" },
+        .Tls { detail, .. } => gfs_core.GfsHttpError { kind: .Tls, detail: "TLS 证书或握手失败：${detail}" },
+        .Cancelled => gfs_core.GfsHttpError { kind: .Cancelled, detail: "请求已取消" },
+        .Connect { detail } => gfs_core.GfsHttpError { kind: .Network, detail: "连接失败：${detail}" },
+        .Dns { host, detail } => gfs_core.GfsHttpError { kind: .Network, detail: "DNS 解析失败（${host}）：${detail}" },
+        .Transport { detail } => gfs_core.GfsHttpError { kind: .Network, detail: "网络传输失败：${detail}" },
+        .BodyRead { detail } => gfs_core.GfsHttpError { kind: .Network, detail: "读取响应中断：${detail}" },
+        .Insecure => gfs_core.GfsHttpError { kind: .Other, detail: "拒绝非 HTTPS 明文连接" },
+        .InvalidUrl { detail } => gfs_core.GfsHttpError { kind: .Other, detail: "URL 无效：${detail}" },
+        _ => gfs_core.GfsHttpError { kind: .Other, detail: "HTTP 请求失败" },
+    }
+}
+
+fn client_err_to_gfs(e: http.ClientError) -> gfs_core.GfsHttpError {
+    match e {
+        http.ClientError.Request { kind, .. } => request_err_to_gfs(kind),
+        http.ClientError.Response { status, .. } => gfs_core.GfsHttpError { kind: .Other, detail: "HTTP 响应处理失败（${status}）" },
+    }
+}
+
+fn one_result_from_client(res: Result<http.ClientResponse, http.ClientError>) -> Result<gfs_core.GfsHttpResp, gfs_core.GfsHttpError> {
+    match res {
+        .Ok(r) => .Ok(resp_to_gfs(r)),
+        .Err(e) => match e {
+            // 非 2xx 也返回 GfsHttpResp 交业务层分类（保留 message 与限流响应头）；传输层异常才走 GfsHttpError。
+            http.ClientError.Response { status, headers, body, .. } =>
+                .Ok(gfs_core.GfsHttpResp { status, headers: collect_gfs_headers(headers), body: body.clone() }),
+            _ => .Err(client_err_to_gfs(e)),
+        },
+    }
+}
+
+pub layer GfsHttpLive: gfs_core.GfsHttp needs { http.Client } {
+    fn send(req: gfs_core.GfsHttpReq) -> gfs_core.GfsHttpResp fails { gfs_core.GfsHttpError } {
+        let creq = build_client_request(req)?
+        let res: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(creq)
+        match one_result_from_client(res) {
+            .Ok(r) => r,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn send_many(reqs: [gfs_core.GfsHttpReq], max_in_flight: u64) -> Vec<Result<gfs_core.GfsHttpResp, gfs_core.GfsHttpError>> {
+        let c_reqs: Vec<http.ClientRequest> = []
+        let orig_indices: Vec<u64> = []
+        let pre: Vec<Result<gfs_core.GfsHttpResp, gfs_core.GfsHttpError>> = []
+        for i in 0..reqs.len() {
+            let req: gfs_core.GfsHttpReq = reqs[i]
+            let bres: Result<http.ClientRequest, gfs_core.GfsHttpError> = try build_client_request(req)
+            match bres {
+                .Ok(cr) => {
+                    c_reqs.push(cr)
+                    orig_indices.push(i)
+                    pre.push(.Err(gfs_core.GfsHttpError { kind: .Other, detail: "pending" }))
+                },
+                .Err(e) => {
+                    pre.push(.Err(e))
+                },
+            }
+        }
+        let final_out: Vec<Result<gfs_core.GfsHttpResp, gfs_core.GfsHttpError>> = pre.clone()
+        if c_reqs.len() > 0u64 {
+            let c_results = http.Client.execute_all(c_reqs.view_of(), max_in_flight)
+            for k in 0..c_results.len() {
+                let idx = orig_indices[k]
+                final_out[idx] = one_result_from_client(c_results[k])
+            }
+        }
+        final_out
+    }
+}

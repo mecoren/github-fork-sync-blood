@@ -1,0 +1,97 @@
+namespace gfs_core;
+
+// ============================================================================
+// 离线演示数据（对应参考端 gfs-fixture）
+// ============================================================================
+
+priv fn fixture_pad3(n: u64) -> str {
+    if n < 10u64 { "00${n}" }
+    else if n < 100u64 { "0${n}" }
+    else { "${n}" }
+}
+
+pub fn fixture_rows(count: u64, now_secs: i64) -> Vec<RepoRow> {
+    let owners: Vec<str> = ["octocat", "rust-lang", "zed-industries", "longbridge", "microsoft"]
+    let languages: Vec<str> = ["Rust", "TypeScript", "C++", "Go", "Python"]
+    let rows: Vec<RepoRow> = []
+    for index in 0u64..count {
+        let owner: str = owners[(index % 5u64)].clone()
+        let name: str = "sample-repo-${fixture_pad3(index)}"
+        let fork: bool = index % 6u64 != 0u64
+        let homepage: Option<str> = if index % 4u64 == 0u64 {
+            .Some("https://github.com/${owner}/${name}")
+        } else {
+            .None
+        }
+        let parent_full_name: Option<str> = if fork {
+            .Some("upstream/${name}")
+        } else {
+            .None
+        }
+        let parent_default_branch: Option<str> = if fork {
+            .Some("main")
+        } else {
+            .None
+        }
+        let description: str = if index % 9u64 == 0u64 {
+            ""
+        } else {
+            "A sample repository for the fork sync list, item ${index}."
+        }
+        let hours: i64 = (index % 240u64).to_i64()
+        rows.push(RepoRow {
+            id: 10_000u64 + index,
+            full_name: "${owner}/${name}",
+            owner,
+            name,
+            fork,
+            description,
+            homepage,
+            default_branch: "main",
+            parent_full_name,
+            parent_default_branch,
+            html_url: "https://github.com/${owner}/${name}",
+            private: index % 11u64 == 0u64,
+            archived: false,
+            stars: (index * 7u64) % 400u64,
+            language: .Some(languages[(index % 5u64)].clone()),
+            latest_commit_at: .Some(now_secs - hours * 3600i64),
+        })
+    }
+    rows
+}
+
+pub fn fixture_statuses(rows: [RepoRow]) -> std.Map<u64, RepoStatus> {
+    let map: std.Map<u64, RepoStatus> = std.Map.new<u64, RepoStatus>()
+    for index in 0u64..rows.len {
+        let row = rows[index]
+        let mod7: u64 = index % 7u64
+        if mod7 == 0u64 {
+            map.insert(row.id, status_problem("检查失败", "示例错误：无法读取上游仓库信息（fixture 模式）。"))
+        } else if mod7 == 1u64 || mod7 == 4u64 {
+            map.insert(row.id, status_behind(index % 12u64 + 1u64, 0u64))
+        } else if mod7 == 2u64 {
+            map.insert(row.id, status_ahead(index % 5u64 + 1u64))
+        } else if mod7 == 3u64 || mod7 == 6u64 {
+            map.insert(row.id, status_latest())
+        }
+    }
+    map
+}
+
+pub fn fixture_sample_status(index: u64) -> RepoStatus {
+    let m: u64 = index % 6u64
+    if m == 0u64 {
+        status_behind(index % 9u64 + 1u64, 0u64)
+    } else if m == 1u64 {
+        status_ahead(index % 4u64 + 1u64)
+    } else if m == 2u64 {
+        status_latest()
+    } else if m == 3u64 {
+        status_synced("已同步")
+    } else if m == 4u64 {
+        status_problem("冲突，需手动处理", "示例冲突：该 Fork 与上游存在合并冲突。")
+    } else {
+        status_latest()
+    }
+}

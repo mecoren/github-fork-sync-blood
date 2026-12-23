@@ -1,0 +1,26 @@
+Package {
+    name: "gfs-probe"
+    entry: "gfs_probe.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    ffi: Ffi {
+        symbols: [
+            "@indirect",
+            "LoadLibraryW", "GetProcAddress", "FreeLibrary", "lstrlenA", "RtlMoveMemory",
+            "SendMessageW", "PostMessageW", "SetCursorPos", "GetCursorPos", "IsIconic",
+            "IsWindow", "GetWindowRect", "SetForegroundWindow", "SetFocus", "ClientToScreen", "ShowWindow",
+        ]
+        windows: Link {
+            libs: ["kernel32", "user32"]
+        }
+    }
+    deps: [
+        Dep { name: "gfs-core" },
+        Dep { name: "gfs-win", allow_ffi: true },
+        Dep { name: "gfs-desktop", allow_ffi: true, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.app", allow_ffi: true },
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "http.tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+    ]
+}

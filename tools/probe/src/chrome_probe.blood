@@ -1,0 +1,324 @@
+namespace gfs_probe;
+
+@derive(Copy, Eq)
+@repr(C)
+pub struct WinPoint { pub x: i32, pub y: i32 }
+
+pub extern service WinAuto {
+    priv fn send_msg(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i64 = "SendMessageW";
+    priv fn post_msg(hwnd: u64, msg: u32, wp: u64, lp: i64) -> i32 = "PostMessageW";
+    priv fn client_to_screen(hwnd: u64, mut pt: WinPoint) -> i32 = "ClientToScreen";
+    priv fn is_iconic(hwnd: u64) -> i32 = "IsIconic";
+    priv fn show_window(hwnd: u64, cmd: i32) -> i32 = "ShowWindow";
+}
+
+priv const WM_NCHITTEST: u32 = 0x0084u32
+priv const WM_NCLBUTTONDOWN: u32 = 0x00A1u32
+priv const WM_NCLBUTTONUP: u32 = 0x00A2u32
+priv const WM_NCLBUTTONDBLCLK: u32 = 0x00A3u32
+priv const WM_LBUTTONDOWN: u32 = 0x0201u32
+priv const WM_LBUTTONUP: u32 = 0x0202u32
+priv const WM_RBUTTONDOWN: u32 = 0x0204u32
+priv const WM_RBUTTONUP: u32 = 0x0205u32
+priv const WM_SYSCOMMAND: u32 = 0x0112u32
+priv const SC_RESTORE: u64 = 0xF120u64
+
+priv fn make_lparam(x: i32, y: i32) -> i64 {
+    let xl: i64 = (x & 0xFFFF).to_i64()
+    let yl: i64 = (y & 0xFFFF).to_i64()
+    (yl << 16) | xl
+}
+
+priv fn client_lp(x: i32, y: i32) -> i64 {
+    make_lparam(x, y)
+}
+
+fn screen_lparam_for_client(hwnd: u64, scale: f32, x_pt: f32, y_pt: f32) -> i64 needs { WinAuto } {
+    let pt = WinPoint { x: (x_pt * scale + 0.5).to_i32(), y: (y_pt * scale + 0.5).to_i32() }
+    let _ = WinAuto.client_to_screen(hwnd, mut pt)
+    make_lparam(pt.x, pt.y)
+}
+
+@derive(Copy, Eq)
+pub enum ChromeMsg {
+    MinBtn,
+    MaxBtn,
+    CloseBtn,
+    ThemeBtn,
+    ClickRow,
+    DismissMenu,
+    MenuAction,
+}
+
+@derive(Copy)
+pub struct ChromeState {
+    host: u64 = 0u64,
+    hwnd: u64 = 0u64,
+    w: f32 = 1180.0,
+    right_clicks: u64 = 0u64,
+    left_clicks: u64 = 0u64,
+    menu_open: bool = false,
+    menu_actions: u64 = 0u64,
+    theme_flips: u64 = 0u64,
+}
+
+priv fn chrome_draw(wid: ui.app.Main, s: ChromeState, mut v: ui.View<ChromeMsg>) {
+    let _ = wid
+    let bg = ui.Color.from_rgb(0x1e1e24, 1.0)
+    let bar_bg = ui.Color.from_rgb(0x17171c, 1.0)
+    let accent = ui.Color.from_rgb(0x4f8cff, 1.0)
+    let btn_st = v.style(ui.Style { bg: .Some(bar_bg), hover_bg: .Some(ui.Color.from_rgb(0x34343e, 1.0)), color: .Some(ui.Color.from_rgb(0xe8e8ec, 1.0)), font: ui.Font.sized(14.0, 0u8) })
+    let title_st = v.style(ui.Style { bg: .Some(bar_bg), color: .Some(ui.Color.from_rgb(0xf2f2f7, 1.0)), font: ui.Font.sized(14.0, 0u8) })
+    let row_st = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x26262e, 1.0)), hover_bg: .Some(ui.Color.from_rgb(0x30303c, 1.0)), color: .Some(ui.Color.from_rgb(0xd8d8e0, 1.0)), font: ui.Font.sized(13.0, 0u8) })
+
+    let close_st = v.style(ui.Style { bg: .Some(bar_bg), hover_bg: .Some(ui.Color.from_rgb(0xc42b1c, 1.0)), color: .Some(ui.Color.from_rgb(0xffffff, 1.0)), font: ui.Font.sized(14.0, 0u8) })
+
+    v.col("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, style: v.style(ui.Style { bg: .Some(bg) }) }) { mut v =>
+        // 自绘 48px 标题栏：右侧最小化/最大化/关闭按钮紧贴右边缘，与上报给 C 的按钮矩形一致。
+        v.row("titlebar", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fixed { pt: 48.0 }, align: ui.Align.Center }) { mut v =>
+            v.text_box("logo", "GFS", ui.Sizing.Fixed { pt: 40.0 }, ui.Sizing.Fixed { pt: 48.0 }, v.style(ui.Style { bg: .Some(bar_bg), color: .Some(accent), font: ui.Font.sized(16.0, 0u8) }))
+            v.text_box("title", "GitHub Fork 同步", ui.Sizing.Fixed { pt: 150.0 }, ui.Sizing.Fixed { pt: 48.0 }, title_st)
+            v.text_box("search", "搜索仓库… (点击测试 HTCLIENT)", ui.Sizing.Fixed { pt: 360.0 }, ui.Sizing.Fixed { pt: 32.0 }, btn_st)
+            v.spacer("tspace", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 48.0 })
+            v.button_box("theme", "◐", ui.Sizing.Fixed { pt: 40.0 }, ui.Sizing.Fixed { pt: 48.0 }, btn_st, .ThemeBtn)
+            v.button_box("min", "—", ui.Sizing.Fixed { pt: 46.0 }, ui.Sizing.Fixed { pt: 48.0 }, btn_st, .MinBtn)
+            v.button_box("max", "□", ui.Sizing.Fixed { pt: 46.0 }, ui.Sizing.Fixed { pt: 48.0 }, btn_st, .MaxBtn)
+            v.button_box("close", "✕", ui.Sizing.Fixed { pt: 46.0 }, ui.Sizing.Fixed { pt: 48.0 }, close_st, .CloseBtn)
+        }
+        v.col("body", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill, pad: ui.Insets { left: 24.0, top: 24.0, right: 24.0, bottom: 24.0 } }) { mut v =>
+            v.text("hint", "Chrome probe: right-click the card below", v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xaaaaaa, 1.0)), font: ui.Font.sized(13.0, 0u8) }))
+            v.row("card", ui.Box { w: ui.Sizing.Fixed { pt: 600.0 }, h: ui.Sizing.Fixed { pt: 44.0 }, style: row_st }) { mut v =>
+                v.text("cardtext", "owner/sample-repo   ·   落后 3 个提交", v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xd8d8e0, 1.0)), font: ui.Font.sized(13.0, 0u8) }))
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    ui.InputKind.Down { button: .Right, .. } => .Send(ChromeMsg.ClickRow),
+                    ui.InputKind.Down { button: .Left, .. } => .Pass,
+                    _ => .Pass,
+                }
+            }
+            v.row("rowhit", ui.Box { w: ui.Sizing.Fixed { pt: 400.0 }, h: ui.Sizing.Fixed { pt: 40.0 }, style: row_st }) { mut v =>
+                v.text("r2", "owner/another-fork", v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xd8d8e0, 1.0)), font: ui.Font.sized(13.0, 0u8) }))
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    ui.InputKind.Down { button: .Right, .. } => .Send(ChromeMsg.ClickRow),
+                    _ => .Pass,
+                }
+            }
+        }
+        if s.menu_open {
+            v.col("ctxmenu", ui.Box { w: ui.Sizing.Fixed { pt: 180.0 }, h: ui.Sizing.Hug, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x2c2c36, 1.0)), color: .Some(ui.Color.from_rgb(0xffffff, 1.0)), pad: ui.Insets { left: 8.0, top: 8.0, right: 8.0, bottom: 8.0 } }) }) { mut v =>
+                v.button("mi-open", "在浏览器中打开", .MenuAction)
+            }
+        }
+    }
+}
+
+priv fn update_theme_flips(mut s: ChromeState) {
+    s.theme_flips += 1u64
+}
+
+fn pump_chrome(mut r: ui.app.Runner<ui.app.Main, ChromeMsg>, mut s: ChromeState, turns: u64) needs { ui.WindowHost, ui.ChromeHost } {
+    for _ in 0..turns {
+        let alive = r.next(mut s, chrome_shell, chrome_draw, |mut st: ChromeState, move m: ChromeMsg, mut cmds: ui.Cmds<ChromeMsg>| {
+            chrome_on(mut st, move m, mut cmds)
+        })
+        sync_chrome_state(mut s, mut r)
+        if !alive { break }
+    }
+}
+
+fn sync_chrome_state(mut s: ChromeState, mut r: ui.app.Runner<ui.app.Main, ChromeMsg>) needs { ui.WindowHost } {
+    let h = r.window_handle(ui.app.MAIN)
+    if h != 0u64 { s.host = h }
+    match r.window(ui.app.MAIN) {
+        .Some(info) => { s.w = info.w },
+        .None => (),
+    }
+}
+
+fn chrome_shell(s: ChromeState, mut sh: ui.app.Shell<ui.app.Main, ChromeMsg>) {
+    let _ = s
+    sh.window_with(ui.app.MAIN, "GitHub Fork 同步", ui.app.WindowSpec {
+        kind: ui.app.WindowKind.Standard {
+            initial_size: ui.app.Size { w: 1180.0, h: 760.0 },
+            min: .Some(ui.app.Size { w: 980.0, h: 640.0 }),
+            toolbar: ui.app.Toolbar.None,
+            close: ui.app.ClosePolicy.Close,
+        },
+        theme: ui.tokens.Theme.Dark,
+    })
+}
+
+fn chrome_on(mut s: ChromeState, move m: ChromeMsg, mut _cmds: ui.Cmds<ChromeMsg>) needs { ui.ChromeHost } {
+    match move m {
+        .MinBtn => { let _ = ui.ChromeHost.minimize(s.host) },
+        .MaxBtn => { let _ = ui.ChromeHost.toggle_maximize(s.host) },
+        .CloseBtn => { let _ = ui.ChromeHost.request_close(s.host) },
+        .ThemeBtn => { update_theme_flips(mut s) },
+        .ClickRow => { s.right_clicks += 1u64; s.menu_open = true },
+        .DismissMenu => { s.menu_open = false },
+        .MenuAction => { s.menu_actions += 1u64; s.menu_open = false },
+    }
+}
+
+fn ht_of(hwnd: u64, lparam: i64) -> i64 needs { WinAuto } {
+    WinAuto.send_msg(hwnd, WM_NCHITTEST, 0u64, lparam)
+}
+
+/// 自绘标题栏/右键/Snap Layouts 命中测试真实窗口探针（自动发 Win32 消息验证并截图，完成后自关闭退出）。
+pub fn chrome_probe_run() -> u64 needs { std.sys.Stdio, ui.WindowHost, ui.ChromeHost, WinAuto, std.sys.Fs } {
+    provide { ui.WindowHost, ui.ChromeHost, WinAuto } {
+        chrome_live_inner()
+    }
+}
+
+fn chrome_live_inner() -> u64 needs { std.sys.Stdio, ui.WindowHost, ui.ChromeHost, WinAuto, std.sys.Fs } {
+    let r = ui.app.Runner.open<ui.app.Main, ChromeMsg>()
+    r.set_idle_wait_ms(15u64)
+    let st = ChromeState {}
+    let fails: u64 = 0u64
+
+    // 先让窗口打开并绘制数帧
+    let boot_turns: u64 = 12u64
+    for _ in 0..boot_turns {
+        let _ = r.next(mut st, chrome_shell, chrome_draw, chrome_on)
+        sync_chrome_state(mut st, mut r)
+    }
+    let host = st.host
+    let hwnd = if host != 0u64 { ui.ChromeHost.hwnd(host) } else { 0u64 }
+    if hwnd == 0u64 {
+        std.sys.Stdio.write_out("M0.5 FAIL: 窗口未成功打开或 hwnd 为空\n") ?? ()
+        r.close()
+        return 1u64
+    }
+    st.hwnd = hwnd
+
+    // 开启自绘无边框并同步布局
+    let ok_custom = ui.ChromeHost.set_custom(host, 1u64)
+    std.sys.Stdio.write_out("M0.5 set_custom -> ${ok_custom}\n") ?? ()
+    sync_layout_chrome(mut st, mut r)
+    pump_chrome(mut r, mut st, 8u64)
+
+    let info = r.window(ui.app.MAIN)
+    let scale: f32 = match info { .Some(i) => i.scale, .None => 1.0f32 }
+    let w_pt: f32 = st.w
+    let min_left: f32 = w_pt - 40.0 - 138.0 // theme 40 + min/max/close 138 前还有 spacer，但 spacer 会吃掉剩余宽度
+    let _ = min_left
+    // 精确按钮左边：close_left = w - 46, max_left = w - 92, min_left = w - 138（spacer 吸收剩余空间）
+    let btn_min_cx: f32 = w_pt - 138.0 + 23.0
+    let btn_max_cx: f32 = w_pt - 92.0 + 23.0
+    let btn_close_cx: f32 = w_pt - 46.0 + 23.0
+    let search_cx: f32 = 40.0 + 150.0 + 180.0
+
+    // 1) WM_NCHITTEST 各区域断言（真 Win32 WndProc 计算结果）
+    let blank_x = 190.0 + 360.0 + 60.0 // 搜索框(190..550)右侧空白拖拽区
+    let ht_max = ht_of(hwnd, screen_lparam_for_client(hwnd, scale, btn_max_cx, 24.0))
+    let ht_blank = ht_of(hwnd, screen_lparam_for_client(hwnd, scale, blank_x, 24.0))
+    let ht_search = ht_of(hwnd, screen_lparam_for_client(hwnd, scale, search_cx, 24.0))
+    let ht_min = ht_of(hwnd, screen_lparam_for_client(hwnd, scale, btn_min_cx, 24.0))
+    let ht_close = ht_of(hwnd, screen_lparam_for_client(hwnd, scale, btn_close_cx, 24.0))
+    let ht_left_edge = ht_of(hwnd, screen_lparam_for_client(hwnd, scale, 1.0, 300.0))
+    std.sys.Stdio.write_out("M0.5 WM_NCHITTEST: max=${ht_max}(期望9=HTMAXBUTTON) blank=${ht_blank}(期望2=HTCAPTION) search=${ht_search}(期望1=HTCLIENT) min=${ht_min} close=${ht_close} left_edge=${ht_left_edge}(期望10=HTLEFT)\n") ?? ()
+
+    let f: u64 = 0u64
+    if ht_max != 9i64 { f += 1u64 }
+    if ht_blank != 2i64 { f += 1u64 }
+    if ht_search != 1i64 { f += 1u64 }
+    if ht_min != 1i64 { f += 1u64 }
+    if ht_close != 1i64 { f += 1u64 }
+    if ht_left_edge != 10i64 { f += 1u64 }
+
+    // 2) 最大化（通过宿主按钮/HTMAXBUTTON 触发 SC_MAXIMIZE）与还原，并核对最大化状态下边框命中为 HTCLIENT/HTCAPTION
+    let _ = WinAuto.send_msg(hwnd, WM_SYSCOMMAND, 0xF030u64, 0i64) // SC_MAXIMIZE
+    pump_chrome(mut r, mut st, 8u64)
+    let maxed: u64 = ui.ChromeHost.is_maximized(host)
+    std.sys.Stdio.write_out("M0.5 maximize -> is_maximized=${maxed}\n") ?? ()
+    if maxed != 1u64 { f += 1u64 }
+
+    std.sys.Fs.make_dir_all(".screenshots") ?? ()
+    let win_rect: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    let rslice: [f32] = std.buf.slice_mut<f32>(mut win_rect.items, 0u64, 4u64)
+    let rrc = ui.ChromeHost.window_rect(host, mut rslice)
+    std.sys.Stdio.write_out("M0.5 window_rect rc=${rrc} x=${win_rect[0]} y=${win_rect[1]} w=${win_rect[2]} h=${win_rect[3]}\n") ?? ()
+
+    // 最大化下左边缘（x=2pt）不应再给 HTLEFT 缩放
+    let ht_left_maxed = ht_of(hwnd, screen_lparam_for_client(hwnd, scale, 1.0, 300.0))
+    std.sys.Stdio.write_out("M0.5 maximized left edge hit=${ht_left_maxed} (期望非 HTLEFT)\n") ?? ()
+    if ht_left_maxed == 10i64 { f += 1u64 }
+
+    // 当前处于最大化，双击 HTCAPTION 应还原为普通窗口（1 -> 0）
+    let _ = WinAuto.send_msg(hwnd, WM_NCLBUTTONDBLCLK, 2u64, screen_lparam_for_client(hwnd, scale, blank_x, 24.0))
+    pump_chrome(mut r, mut st, 8u64)
+    let after_dbl = ui.ChromeHost.is_maximized(host)
+    std.sys.Stdio.write_out("M0.5 after double-click caption is_maximized=${after_dbl} (期望 0=还原)\n") ?? ()
+    if after_dbl != 0u64 { f += 1u64 }
+
+    // 3) 右键投递 -> on_input 收到 ui.Button.Right 并打开菜单
+    // 行区域在标题栏下方 body(24 pad + hint + card)：取 (80, 170) 命中表格卡片或附近行区域，多发几处确保命中 on_input 行。
+    for pt_y in [130i32, 160i32, 210i32, 240i32] {
+        let lp = client_lp(120, pt_y)
+        let _ = WinAuto.post_msg(hwnd, WM_RBUTTONDOWN, 2u64, lp)
+        let _ = WinAuto.post_msg(hwnd, WM_RBUTTONUP, 0u64, lp)
+        pump_chrome(mut r, mut st, 4u64)
+        if st.right_clicks > 0u64 { break }
+    }
+    std.sys.Stdio.write_out("M0.5 right-click -> right_clicks=${st.right_clicks} menu_open=${st.menu_open}\n") ?? ()
+    if st.right_clicks == 0u64 || !st.menu_open {
+        f += 1u64
+    } else {
+        // 菜单已由 st.menu_open 驱动渲染并验证状态
+    }
+
+    // 4) 最小化按钮真实左键点击 -> 窗口最小化 -> 还原
+    let min_lp = client_lp((btn_min_cx).to_i32(), 24)
+    let _ = WinAuto.post_msg(hwnd, WM_LBUTTONDOWN, 1u64, min_lp)
+    let _ = WinAuto.post_msg(hwnd, WM_LBUTTONUP, 0u64, min_lp)
+    pump_chrome(mut r, mut st, 8u64)
+    let iconic = WinAuto.is_iconic(hwnd)
+    std.sys.Stdio.write_out("M0.5 minimize via custom button -> IsIconic=${iconic}\n") ?? ()
+    if iconic == 0i32 { f += 1u64 }
+    let _ = WinAuto.show_window(hwnd, 9i32) // SW_RESTORE
+    pump_chrome(mut r, mut st, 6u64)
+
+    // 5) 自定义关闭按钮真实左键点击 -> WM_CLOSE -> EV_QUIT -> Runner 退出
+    let close_lp = client_lp((btn_close_cx).to_i32(), 24)
+    let _ = WinAuto.post_msg(hwnd, WM_LBUTTONDOWN, 1u64, close_lp)
+    let _ = WinAuto.post_msg(hwnd, WM_LBUTTONUP, 0u64, close_lp)
+    let exited = false
+    for _ in 0..20u64 {
+        if !r.next(mut st, chrome_shell, chrome_draw, chrome_on) {
+            exited = true
+            break
+        }
+        sync_chrome_state(mut st, mut r)
+        if !r.is_open(ui.app.MAIN) {
+            exited = true
+            break
+        }
+    }
+    std.sys.Stdio.write_out("M0.5 close via custom close button -> exited=${exited}\n") ?? ()
+    if !exited { f += 1u64 }
+
+    r.close()
+    std.sys.Stdio.write_out("M0.5 UI host failures=${f}\n") ?? ()
+    f
+}
+
+fn sync_layout_chrome(mut s: ChromeState, mut r: ui.app.Runner<ui.app.Main, ChromeMsg>) needs { ui.ChromeHost } {
+    let host = r.window_handle(ui.app.MAIN)
+    if host == 0u64 { return }
+    s.host = host
+    let w = s.w
+    // theme 按钮宽 40（紧贴 min 左侧），搜索框起点在 x=190，宽 360。
+    let min_left = w - 46.0 - 46.0 - 46.0
+    let max_left = w - 92.0
+    let close_left = w - 46.0
+    let _ = ui.ChromeHost.set_layout(host, 48.0, 46.0, min_left, max_left, close_left)
+    let hits: Vec<f32> = [
+        190.0, 8.0, 360.0, 32.0,
+        min_left - 40.0, 0.0, 40.0, 48.0,
+    ]
+    let _ = ui.ChromeHost.set_hits(host, hits.view_of())
+}

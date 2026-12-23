@@ -1,0 +1,5 @@
+namespace gfs_win;
+
+pub fn backend() -> str {
+    "windows"
+}

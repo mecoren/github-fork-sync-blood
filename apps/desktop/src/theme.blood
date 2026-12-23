@@ -1,0 +1,309 @@
+namespace gfs_desktop;
+
+// 布局常量：与 GPUI 端 `theme.rs` / `theme.json` 对齐（行高 40、表头 36、工具栏 44、标题栏 48）。
+pub const TITLEBAR_HEIGHT: f32 = 48.0
+pub const NAV_WIDTH: f32 = 184.0
+pub const NAV_RAIL: f32 = 48.0
+pub const PAGE_PADDING: f32 = 12.0
+pub const ROW_HEIGHT: f32 = 40.0
+pub const HEADER_HEIGHT: f32 = 36.0
+pub const TOOLBAR_HEIGHT: f32 = 44.0
+pub const STATUS_HEIGHT: f32 = 30.0
+pub const METRICS_HEIGHT_DEFAULT: f32 = 78.0
+pub const BASE_FONT: f32 = 13.0
+pub const CAPTION_WIDTH: f32 = 46.0
+pub const CAPTION_HEIGHT: f32 = 32.0
+pub const NAV_ITEM_HEIGHT: f32 = 36.0
+pub const NAV_ITEM_GAP: f32 = 4.0
+pub const LINE_HEIGHT: f32 = 1.4
+pub const DETAILS_WIDTH: f32 = 348.0
+pub const DETAILS_MIN_WIDTH: f32 = 300.0
+pub const DETAILS_MAX_WIDTH: f32 = 560.0
+pub const SELECT_WIDTH: f32 = 36.0
+pub const DEFAULT_NAME_WIDTH: f32 = 280.0
+pub const NAME_MIN_WIDTH: f32 = 180.0
+pub const NAME_MAX_WIDTH: f32 = 900.0
+pub const CELL_PADDING: f32 = 10.0
+pub const SEGMENT_FULL_WIDTH: f32 = 940.0
+pub const SEGMENT_WITHOUT_COUNTS_WIDTH: f32 = 700.0
+
+/// 对应参考 `layout::status_bar_height`（字号缩放后 12px 行盒 + 14px 上下内边距）。
+pub fn status_bar_height(font_scale: f32) -> f32 {
+    14.0 + 12.0 * LINE_HEIGHT * (if font_scale > 0.01 { font_scale } else { 0.01 })
+}
+
+pub fn font_pt(base: f32, font_scale: f32) -> f32 {
+    base * font_scale
+}
+
+pub fn color_with_alpha(c: ui.Color, a: f32) -> ui.Color {
+    ui.Color { r: c.r, g: c.g, b: c.b, a: a }
+}
+
+pub fn color_opacity(c: ui.Color, mul: f32) -> ui.Color {
+    ui.Color { r: c.r, g: c.g, b: c.b, a: c.a * mul }
+}
+
+/// 近似 GPUI `brighter`（对 HSL 亮度 ×1.08）：对线性通道等比提亮，视觉上保持主按钮悬停提亮幅度。
+priv fn brighten_ch(v: f32) -> f32 {
+    if v * 1.16 > 1.0 { 1.0 } else { v * 1.16 }
+}
+
+pub fn color_brighter(c: ui.Color) -> ui.Color {
+    ui.Color { r: brighten_ch(c.r), g: brighten_ch(c.g), b: brighten_ch(c.b), a: c.a }
+}
+
+fn hex6(h: u32, a: f32) -> ui.Color {
+    ui.Color.from_rgb(h, a)
+}
+
+fn hex8(h: u32) -> ui.Color {
+    let rgb = h >> 8u32
+    let a = ((h & 0xffu32).to_f32()) / 255.0
+    ui.Color.from_rgb(rgb, a)
+}
+
+pub struct ShapeTokens {
+    pub panel_radius: f32 = 14.0,
+    pub control_radius: f32 = 8.0,
+    pub segment_track_radius: f32 = 9.0,
+    pub segment_pill_radius: f32 = 7.0,
+    pub chip_radius: f32 = 6.0,
+    pub row_icon_radius: f32 = 7.0,
+    pub menu_radius: f32 = 12.0,
+    pub menu_item_radius: f32 = 6.0,
+    pub table_radius: f32 = 6.0,
+    pub toast_radius: f32 = 12.0,
+    pub checkbox_radius: f32 = 4.0,
+    pub metrics_height: f32 = 96.0,
+    pub flat: bool = false,
+}
+
+pub fn default_shape() -> ShapeTokens {
+    ShapeTokens {}
+}
+
+pub fn mono_shape() -> ShapeTokens {
+    ShapeTokens {
+        panel_radius: 26.0,
+        control_radius: 999.0,
+        segment_track_radius: 999.0,
+        segment_pill_radius: 999.0,
+        chip_radius: 999.0,
+        row_icon_radius: 999.0,
+        menu_radius: 16.0,
+        menu_item_radius: 8.0,
+        table_radius: 4.0,
+        toast_radius: 999.0,
+        checkbox_radius: 4.0,
+        metrics_height: 116.0,
+        flat: true,
+    }
+}
+
+pub struct Palette {
+    pub ink: ui.Color = ui.Color.clear(),
+    pub ink2: ui.Color = ui.Color.clear(),
+    pub ink3: ui.Color = ui.Color.clear(),
+    pub canvas: ui.Color = ui.Color.clear(),
+    pub surface1: ui.Color = ui.Color.clear(),
+    pub surface2: ui.Color = ui.Color.clear(),
+    pub hairline: ui.Color = ui.Color.clear(),
+    pub hairline_strong: ui.Color = ui.Color.clear(),
+    pub hover: ui.Color = ui.Color.clear(),
+    pub press: ui.Color = ui.Color.clear(),
+    pub control: ui.Color = ui.Color.clear(),
+    pub control_hover: ui.Color = ui.Color.clear(),
+    pub control_checked: ui.Color = ui.Color.clear(),
+    pub accent: ui.Color = ui.Color.clear(),
+    pub accent_ink: ui.Color = ui.Color.clear(),
+    pub on_accent: ui.Color = ui.Color.clear(),
+    pub action: ui.Color = ui.Color.clear(),
+    pub on_action: ui.Color = ui.Color.clear(),
+    pub action_hover: ui.Color = ui.Color.clear(),
+    pub action_active: ui.Color = ui.Color.clear(),
+    pub dot_off: ui.Color = ui.Color.clear(),
+    pub paper: ui.Color = ui.Color.clear(),
+    pub on_paper: ui.Color = ui.Color.clear(),
+    pub paper_dot_off: ui.Color = ui.Color.clear(),
+    pub red: ui.Color = ui.Color.clear(),
+    pub ok: ui.Color = ui.Color.clear(),
+    pub warn: ui.Color = ui.Color.clear(),
+    pub urgent: ui.Color = ui.Color.clear(),
+    pub on_urgent: ui.Color = ui.Color.clear(),
+    pub flyout: ui.Color = ui.Color.clear(),
+    pub tip: ui.Color = ui.Color.clear(),
+    pub scrim: ui.Color = ui.Color.clear(),
+    pub scroll_thumb: ui.Color = ui.Color.clear(),
+    pub scroll_thumb_hover: ui.Color = ui.Color.clear(),
+    pub row_border: ui.Color = ui.Color.clear(),
+    pub shape: ShapeTokens = ShapeTokens {},
+    pub mono: bool = false,
+    pub dark: bool = true,
+}
+
+/// 状态语义色（默认皮肤彩色、单色皮肤走黑白点/环语言，与参考 `Palette::status` 一致）。
+pub fn palette_status_color(p: Palette, kind: gfs_core.StatusKind) -> ui.Color {
+    if !p.mono {
+        match kind {
+            .Behind => p.warn,
+            .Ahead => p.ink2,
+            .Latest => p.ok,
+            .Synced => p.ok,
+            .Problem => p.urgent,
+            .Checking => p.accent_ink,
+            .Unknown => p.ink3,
+        }
+    } else {
+        match kind {
+            .Behind => p.ink,
+            .Problem => p.ink,
+            .Ahead => p.ink2,
+            .Checking => p.ink2,
+            .Latest => p.ink2,
+            .Synced => p.ink2,
+            .Unknown => p.ink3,
+        }
+    }
+}
+
+fn default_palette(dark: bool) -> Palette {
+    let surface1 = hex6(if dark { 0x161618 } else { 0xffffff }, 1.0)
+    let surface2 = hex6(if dark { 0x1d1d20 } else { 0xefeff2 }, 1.0)
+    let accent = hex6(if dark { 0x497ef7 } else { 0x2b62ef }, 1.0)
+    Palette {
+        ink: hex6(if dark { 0xededef } else { 0x1b1b1f }, 1.0),
+        ink2: hex6(if dark { 0xa0a0a8 } else { 0x5d5d67 }, 1.0),
+        ink3: hex6(if dark { 0x75757d } else { 0x8b8b94 }, 1.0),
+        canvas: hex6(if dark { 0x0e0e10 } else { 0xf6f6f7 }, 1.0),
+        surface1,
+        surface2,
+        hairline: hex8(if dark { 0xffffff12 } else { 0x00000012 }),
+        hairline_strong: hex8(if dark { 0xffffff20 } else { 0x0000001f }),
+        hover: ui.Color.from_rgb(if dark { 0xffffff } else { 0x000000 }, if dark { 0.045 } else { 0.04 }),
+        press: hex6(if dark { 0x252529 } else { 0xe5e5ea }, 1.0),
+        control: ui.Color.from_rgb(if dark { 0xffffff } else { 0x000000 }, if dark { 0.05 } else { 0.035 }),
+        control_hover: ui.Color.from_rgb(if dark { 0xffffff } else { 0x000000 }, if dark { 0.08 } else { 0.06 }),
+        control_checked: hex6(if dark { 0x242428 } else { 0xffffff }, 1.0),
+        accent,
+        accent_ink: hex6(if dark { 0x497ef7 } else { 0x2b62ef }, 1.0),
+        on_accent: hex6(if dark { 0xf5f5fa } else { 0xfafaff }, 1.0),
+        action: accent,
+        on_action: hex6(if dark { 0xf5f5fa } else { 0xfafaff }, 1.0),
+        action_hover: color_brighter(accent),
+        action_active: color_opacity(accent, 0.88),
+        dot_off: color_opacity(hex6(if dark { 0x75757d } else { 0x8b8b94 }, 1.0), 0.35),
+        paper: hex6(if dark { 0xededef } else { 0x1b1b1f }, 1.0),
+        on_paper: hex6(if dark { 0x0e0e10 } else { 0xf6f6f7 }, 1.0),
+        paper_dot_off: hex6(if dark { 0x0e0e10 } else { 0xf6f6f7 }, 1.0),
+        red: hex6(if dark { 0xf2784b } else { 0xd9603a }, 1.0),
+        ok: hex6(if dark { 0x4cb782 } else { 0x2f9b6b }, 1.0),
+        warn: hex6(if dark { 0xf0bf4c } else { 0xb5851b }, 1.0),
+        urgent: hex6(if dark { 0xf2784b } else { 0xd9603a }, 1.0),
+        on_urgent: hex6(0xffffff, 1.0),
+        flyout: ui.Color.from_rgb(if dark { 0x161619 } else { 0xffffff }, 0.98),
+        tip: ui.Color.from_rgb(if dark { 0x1b1b1e } else { 0xffffff }, 0.98),
+        scrim: ui.Color.from_rgb(if dark { 0x000000 } else { 0x0f0f14 }, if dark { 0.55 } else { 0.32 }),
+        scroll_thumb: ui.Color.from_rgb(if dark { 0xffffff } else { 0x000000 }, if dark { 0.10 } else { 0.12 }),
+        scroll_thumb_hover: ui.Color.from_rgb(if dark { 0xffffff } else { 0x000000 }, if dark { 0.18 } else { 0.20 }),
+        row_border: if dark { ui.Color.clear() } else { ui.Color.clear() },
+        shape: default_shape(),
+        mono: false,
+        dark,
+    }
+}
+
+fn mono_palette(dark: bool) -> Palette {
+    let canvas = hex6(if dark { 0x000000 } else { 0xf4f4f4 }, 1.0)
+    let tile = hex6(if dark { 0x181818 } else { 0xffffff }, 1.0)
+    let tile2 = hex6(if dark { 0x232323 } else { 0xededed }, 1.0)
+    let rule = hex6(if dark { 0x2c2c2c } else { 0xd8d9d9 }, 1.0)
+    let ink = hex6(if dark { 0xffffff } else { 0x0a0a0a }, 1.0)
+    let ink2 = hex6(if dark { 0xb1b3b3 } else { 0x595a5a }, 1.0)
+    let ink3 = hex6(0x6f7070, 1.0)
+    let red = hex6(if dark { 0xe5162f } else { 0xc8102e }, 1.0)
+    let paper = hex6(if dark { 0xf4f4f4 } else { 0x181818 }, 1.0)
+    let on_paper = hex6(if dark { 0x000000 } else { 0xf4f4f4 }, 1.0)
+    let press = hex6(if dark { 0x2f2f2f } else { 0xdedede }, 1.0)
+    Palette {
+        ink,
+        ink2,
+        ink3,
+        canvas,
+        surface1: tile,
+        surface2: tile2,
+        hairline: rule,
+        hairline_strong: rule,
+        hover: hex6(if dark { 0x202020 } else { 0xededed }, 1.0),
+        press,
+        control: tile2,
+        control_hover: press,
+        control_checked: tile2,
+        accent: ink,
+        accent_ink: ink,
+        on_accent: on_paper,
+        action: paper,
+        on_action: on_paper,
+        action_hover: color_opacity(paper, 0.86),
+        action_active: color_opacity(paper, 0.72),
+        dot_off: hex6(if dark { 0x2a2a2a } else { 0xd8d9d9 }, 1.0),
+        paper,
+        on_paper,
+        paper_dot_off: hex6(if dark { 0xd8d9d9 } else { 0x2a2a2a }, 1.0),
+        red,
+        ok: ink2,
+        warn: ink,
+        urgent: red,
+        on_urgent: on_paper,
+        flyout: tile2,
+        tip: paper,
+        scrim: ui.Color.from_rgb(0x000000, if dark { 0.77 } else { 0.43 }),
+        scroll_thumb: hex6(if dark { 0x3c3c3c } else { 0xb1b3b3 }, 1.0),
+        scroll_thumb_hover: ink3,
+        row_border: rule,
+        shape: mono_shape(),
+        mono: true,
+        dark,
+    }
+}
+
+/// 按 `(skin, dark)` 解析色板（与参考 `Palette::resolve` 一致）。
+pub fn resolve_palette(skin: gfs_core.SkinPref, dark: bool) -> Palette {
+    match skin {
+        .Default => default_palette(dark),
+        .Mono => mono_palette(dark),
+    }
+}
+
+/// 将 `ThemePref` + 系统当前是否浅色（来自 `gfs-win` 查询或测试注入）解析成实际暗色布尔值。
+pub fn theme_pref_is_dark(pref: gfs_core.ThemePref, system_light: bool) -> bool {
+    match pref {
+        .Dark => true,
+        .Light => false,
+        .System => !system_light,
+    }
+}
+
+/// 常用样式构造辅助：集中封装让各组件以统一圆角、字色、背景与 hover 表现组合。
+pub fn style_text(color: ui.Color, size_pt: f32, fs: f32, face: u8) -> ui.Style {
+    ui.Style { color: .Some(color), font: ui.Font.sized(font_pt(size_pt, fs), face) }
+}
+
+pub fn style_button(bg: ui.Color, hover_bg: ui.Color, fg: ui.Color, radius: f32, size_pt: f32, fs: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(bg),
+        hover_bg: .Some(hover_bg),
+        color: .Some(fg),
+        radius,
+        font: ui.Font.sized(font_pt(size_pt, fs), ui.FACE_REGULAR),
+    }
+}
+
+pub fn style_field(bg: ui.Color, fg: ui.Color, radius: f32, size_pt: f32, fs: f32) -> ui.Style {
+    ui.Style {
+        bg: .Some(bg),
+        color: .Some(fg),
+        radius,
+        font: ui.Font.sized(font_pt(size_pt, fs), ui.FACE_REGULAR),
+    }
+}

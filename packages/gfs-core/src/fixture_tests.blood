@@ -1,0 +1,58 @@
+namespace gfs_core;
+
+test "fixture rows and statuses match the reference shape" {
+    let rows = fixture_rows(500u64, 1_700_000_000i64)
+    assert rows.len() == 500u64
+    let forks: u64 = 0u64
+    for r in rows {
+        if r.fork { forks += 1u64 }
+    }
+    assert forks == 416u64
+    assert rows[0].id == 10_000u64
+    assert rows[0].full_name == "octocat/sample-repo-000"
+    assert rows[0].name == "sample-repo-000"
+    assert !rows[0].fork
+    assert rows[1].fork
+    assert rows[1].parent_full_name == .Some("upstream/sample-repo-001")
+    assert rows[0].homepage == .Some("https://github.com/octocat/sample-repo-000")
+    assert rows[3].homepage == .None
+    assert rows[0].description == ""
+    assert rows[1].description.contains("item 1")
+    assert rows[0].private
+    assert rows[0].language == .Some("Rust")
+    assert rows[1].language == .Some("TypeScript")
+    assert rows[0].latest_commit_at == .Some(1_700_000_000i64)
+    assert rows[2].latest_commit_at == .Some(1_700_000_000i64 - 7200i64)
+
+    let small = fixture_rows(7u64, 1_700_000_000i64)
+    let st = fixture_statuses(small.view_of())
+    assert st.len() == 6u64
+    let s0 = st.lookup(small[0].id)
+    assert s0.is_some()
+    match s0 {
+        .Some(x) => {
+            assert x.kind is .Problem
+            assert x.text == "检查失败"
+        },
+        .None => assert false,
+    }
+    let s1 = st.lookup(small[1].id)
+    match s1 {
+        .Some(x) => {
+            assert x.kind is .Behind
+            assert x.behind == 2u64
+        },
+        .None => assert false,
+    }
+    let missing = st.lookup(small[5].id)
+    assert missing.is_none()
+
+    let p0 = fixture_sample_status(0u64)
+    assert p0.kind is .Behind && p0.behind == 1u64
+    let p1 = fixture_sample_status(1u64)
+    assert p1.kind is .Ahead && p1.ahead == 2u64
+    assert fixture_sample_status(2u64).kind is .Latest
+    assert fixture_sample_status(3u64).text == "已同步"
+    assert fixture_sample_status(4u64).text == "冲突，需手动处理"
+    assert fixture_sample_status(5u64).kind is .Latest
+}

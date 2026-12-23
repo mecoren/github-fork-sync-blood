@@ -1,0 +1,21 @@
+namespace gfs_win;
+
+/// 把本机 DPAPI 包装成 `gfs_core.Cipher` 服务层，供 `gfs-core` 的 Vault 存储直接 `needs { Cipher }` 使用。
+/// 使用方 `provide { gfs_win.WinCrypt, gfs_win.DpapiCipher }` 即可接通。
+pub layer DpapiCipher: gfs_core.Cipher needs { WinCrypt } {
+    fn protect(data: [u8]) -> Vec<u8> fails { gfs_core.CipherError } {
+        let r: Result<Vec<u8>, DpapiError> = try dpapi_protect(data)
+        match r {
+            .Ok(v) => v,
+            .Err(e) => fail gfs_core.CipherError { code: e.code.to_u64() },
+        }
+    }
+
+    fn unprotect(data: [u8]) -> Vec<u8> fails { gfs_core.CipherError } {
+        let r: Result<Vec<u8>, DpapiError> = try dpapi_unprotect(data)
+        match r {
+            .Ok(v) => v,
+            .Err(e) => fail gfs_core.CipherError { code: e.code.to_u64() },
+        }
+    }
+}

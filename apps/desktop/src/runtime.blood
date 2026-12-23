@@ -1,0 +1,114 @@
+namespace gfs_desktop;
+
+// ============================================================================
+// 后台任务执行器（对应参考端 gfs-runtime）
+// ============================================================================
+
+pub enum RtJob {
+    Load { session: u64, token: str, concurrency: u64 },
+    Check { session: u64, token: str, repos: Vec<gfs_core.RepoRow>, concurrency: u64 },
+    Sync { session: u64, token: str, repos: Vec<gfs_core.RepoRow> },
+}
+
+priv fn rt_gen(gen: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 {
+    let v: u64 = std.sync.Shared.with(gen, |a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Acquire) })
+    v
+}
+
+pub fn RtJob.session(j: RtJob) -> u64 {
+    match j {
+        .Load { session, .. } => session,
+        .Check { session, .. } => session,
+        .Sync { session, .. } => session,
+    }
+}
+
+pub fn runtime_run_job(
+    job: RtJob,
+    gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    ch: std.sync.Channel<gfs_core.AppEvent>,
+) needs { gfs_core.GfsHttp, std.sys.Clock, std.tasks.Tasks } {
+    match job {
+        .Load { session, token, concurrency } => {
+            if rt_gen(gen) != session { return }
+            let lr: Result<Vec<gfs_core.RepoRow>, gfs_core.ApiError> = try gfs_core.github_list_repos(token)
+            match lr {
+                .Err(error) => {
+                    if rt_gen(gen) != session { return }
+                    let _ = ch.send(gfs_core.AppEvent.LoadFailed { session, error })
+                },
+                .Ok(repos_in) => {
+                    let repos = repos_in
+                    if rt_gen(gen) != session { return }
+                    let cache = gfs_core.CommitCache {}
+                    let times = gfs_core.github_latest_commit_batch(
+                        token,
+                        repos.view_of(),
+                        mut cache,
+                        if concurrency < 1u64 { 1u64 } else { concurrency },
+                    )
+                    for i in 0..repos.len() {
+                        if i < times.len() { repos[i].latest_commit_at = times[i] }
+                    }
+                    if rt_gen(gen) != session { return }
+                    let _ = ch.send(gfs_core.AppEvent.Loaded { session, repos })
+                },
+            }
+        },
+        .Check { session, token, repos, concurrency } => {
+            if rt_gen(gen) != session { return }
+            let total: u64 = repos.len()
+            let chunk: u64 = if concurrency < 1u64 { 1u64 } else { concurrency }
+            let done: u64 = 0u64
+            let start: u64 = 0u64
+            while start < total {
+                if rt_gen(gen) != session { return }
+                let end: u64 = if start + chunk < total { start + chunk } else { total }
+                let batch: Vec<gfs_core.RepoRow> = []
+                for i in start..end { batch.push(repos[i].clone()) }
+                let tok = token.clone()
+                let ch_s = ch
+                let gen_s = gen
+                std.tasks.par_for(batch.view_of(), |row: gfs_core.RepoRow| -> () {
+                    if rt_gen(gen_s) != session { return }
+                    let status = gfs_core.github_check_one(tok, row)
+                    if rt_gen(gen_s) != session { return }
+                    let _ = ch_s.send(gfs_core.AppEvent.Status { session, id: row.id, status })
+                })
+                if rt_gen(gen) != session { return }
+                for i in 0..batch.len() {
+                    let row = batch[i]
+                    done += 1u64
+                    let _ = ch.send(gfs_core.AppEvent.Progress { session, phase: .Check, done, total })
+                    let _ = row
+                }
+                start = end
+            }
+            if rt_gen(gen) != session { return }
+            let _ = ch.send(gfs_core.AppEvent.CheckFinished { session, total })
+        },
+        .Sync { session, token, repos } => {
+            if rt_gen(gen) != session { return }
+            let total: u64 = repos.len()
+            for i in 0..repos.len() {
+                if rt_gen(gen) != session { return }
+                if i > 0u64 {
+                    let waited: u64 = 0u64
+                    while waited < 1100u64 {
+                        if rt_gen(gen) != session { return }
+                        std.tasks.sleep(std.time.millis(100)) ?? ()
+                        waited += 100u64
+                    }
+                }
+                if rt_gen(gen) != session { return }
+                let row = repos[i]
+                let outcome = gfs_core.github_sync_one(token, row)
+                if rt_gen(gen) != session { return }
+                let _ = ch.send(gfs_core.AppEvent.SyncResult { session, id: row.id, outcome })
+                let _ = ch.send(gfs_core.AppEvent.Progress { session, phase: .Sync, done: i + 1u64, total })
+            }
+            if rt_gen(gen) != session { return }
+            let _ = ch.send(gfs_core.AppEvent.SyncFinished { session })
+        },
+    }
+}

@@ -1,0 +1,27 @@
+Workspace {
+    members: [
+        "packages/gfs-core",
+        "packages/gfs-win",
+        "apps/desktop",
+        "tools/probe",
+        "pkg/abi",
+        "pkg/ui",
+        "pkg/ui/authority",
+        "pkg/ui/doc",
+        "pkg/ui/handoff",
+        "pkg/ui/render_plan",
+        "pkg/ui/tokens",
+        "pkg/ui/app",
+        "pkg/schedule",
+        "pkg/tls",
+        "pkg/tls/io",
+        "pkg/http",
+        "pkg/http/tls",
+        "pkg/verify",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

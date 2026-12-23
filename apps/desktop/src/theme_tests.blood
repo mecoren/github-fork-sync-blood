@@ -1,0 +1,26 @@
+namespace gfs_desktop;
+
+test "palette resolves GPUI default and mono dark/light tokens" {
+    let pd = resolve_palette(.Default, true)
+    assert pd.dark && !pd.mono
+    assert (pd.shape.panel_radius - 14.0).abs() < 0.01
+    let pl = resolve_palette(.Default, false)
+    assert !pl.dark
+    let md = resolve_palette(.Mono, true)
+    assert md.mono && md.shape.flat
+    assert (md.shape.panel_radius - 26.0).abs() < 0.01
+
+    // 状态色映射：暗色默认皮肤 Behind 用 warn 色，Mono 皮肤 Behind 用 ink
+    let behind_c = palette_status_color(pd, .Behind)
+    assert behind_c == pd.warn
+    assert palette_status_color(md, .Behind) == md.ink
+    assert palette_status_color(pd, .Latest) == pd.ok
+
+    assert theme_pref_is_dark(.Dark, true)
+    assert !theme_pref_is_dark(.Light, false)
+    assert !theme_pref_is_dark(.System, true)
+    assert theme_pref_is_dark(.System, false)
+
+    assert (status_bar_height(1.0) - 30.8).abs() < 0.01
+    assert (status_bar_height(1.25) - 35.0).abs() < 0.01
+}

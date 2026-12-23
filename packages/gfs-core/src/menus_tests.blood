@@ -1,0 +1,149 @@
+namespace gfs_core;
+
+test "header menu exposes sort hide fit columns and layout toggles" {
+    let s = Session.for_tests()
+    let items = header_items(s, "name")
+    assert items.len() == 10u64
+    assert items[0].label == "升序排列"
+    assert items[1].label == "降序排列"
+    assert items[2].separator
+    assert items[3].label == "隐藏“名称”列"
+    assert items[3].disabled
+    assert items[4].label == "自动调整此列宽度"
+    assert items[5].separator
+    assert items[6].label == "选择列..."
+    assert items[6].children.len() == 5u64
+    assert items[6].children[0].checked
+    assert items[6].children[0].disabled
+    assert items[7].label == "自动宽度" && items[7].checked
+    assert items[8].label == "全宽" && !items[8].checked && !items[8].disabled
+    assert items[9].label == "恢复默认列"
+
+    let name_items = header_items(s, "status")
+    assert name_items.len() == 10u64
+    assert !name_items[3].disabled
+    assert name_items[3].label == "隐藏“状态”列"
+
+    // 关闭自动宽度后“全宽”禁用；隐藏一列后对应复选取消。
+    let hidden_layout = table_layout_default()
+    hidden_layout.hidden.push("description")
+    hidden_layout.auto_width = false
+    let s2 = Session.for_tests()
+    s2.settings.value.repo_table = hidden_layout
+    let adjusted = header_items(s2, "name")
+    assert adjusted[8].disabled
+    assert !adjusted[6].children[3].checked
+}
+
+test "row menu reflects sync selection fork state and current column" {
+    let s = Session.for_tests()
+    let row = RepoRow {
+        id: 5u64,
+        full_name: "owner/repo",
+        owner: "owner",
+        name: "repo",
+        fork: true,
+        description: "desc",
+        homepage: .Some("https://example.com"),
+        default_branch: "main",
+        parent_full_name: .Some("up/repo"),
+        parent_default_branch: .Some("main"),
+        html_url: "https://github.com/owner/repo",
+    }
+    let items = row_items(s, row, .Some("status"), .Some(status_behind(2u64, 0u64)), 1_700_000_000i64)
+    assert items[0].label == "查看详情"
+    assert items[1].label == "在浏览器中打开"
+    let copies = items[3]
+    assert copies.label == "复制"
+    // 名称/完整名称/地址/描述/主页/当前列/分隔/全部信息
+    assert copies.children.len() == 8u64
+    assert copies.children[5].label == "当前列（状态）"
+    match copies.children[5].action {
+        .Some(a) => match a { .Copy(t) => assert t == "落后 2 个提交", _ => assert false },
+        .None => assert false,
+    }
+    assert copies.children[7].label == "全部信息"
+    assert items[5].label == "检查状态"
+    assert items[6].label == "加入同步选择"
+    assert !items[6].disabled && !items[6].checked
+    assert items[7].label == "同步此仓库"
+    assert !items[7].disabled
+    assert items[9].label == "全选当前结果"
+    assert items[10].label == "清除当前结果的勾选"
+
+    // 非 Fork：同步选择与同步此仓库禁用。
+    let plain = RepoRow {
+        id: 6u64,
+        full_name: "owner/plain",
+        owner: "owner",
+        name: "plain",
+        fork: false,
+        default_branch: "main",
+        html_url: "https://github.com/owner/plain",
+    }
+    let plain_items = row_items(s, plain, .None, .None, 1_700_000_000i64)
+    assert plain_items[6].disabled
+    assert plain_items[7].disabled
+    assert plain_items[3].children.len() == 5u64
+
+    // 已勾选：标签切换并带 checked。
+    let s2 = Session.for_tests()
+    let _ = s2.set_sync_selected(5u64, true)
+    let selected_items = row_items(s2, row, .None, .None, 1_700_000_000i64)
+    assert selected_items[6].label == "移出同步选择"
+    assert selected_items[6].checked
+}
+
+test "menu geometry uses thirty pixel rows and nine pixel separators" {
+    let items: Vec<TableMenuItem> = [
+        TableMenuItem.action("a", TableMenuAction.SelectAll(true)),
+        TableMenuItem.separator(),
+        TableMenuItem.action("b", TableMenuAction.SelectAll(false)),
+    ]
+    assert menu_height(items.view_of()) == 4.0 + 30.0 + 9.0 + 30.0 + 4.0
+    assert item_top(items.view_of(), 2u64) == 4.0 + 30.0 + 9.0
+}
+
+test "session menu lifecycle runs actions and closes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+    let s = Session.for_tests()
+    let _ = s.install_fixture()
+    let _ = s.open_repo_header_menu("status", 100.0, 60.0)
+    assert s.table_menu.is_some()
+    // 子菜单打开
+    let _ = s.table_menu_click(6u64, false)
+    assert s.table_menu.is_some()
+    match s.table_menu {
+        .Some(m) => assert m.open_sub == .Some(6u64),
+        .None => assert false,
+    }
+    // 点击子菜单项“描述”隐藏列
+    let _ = s.table_menu_click(3u64, true)
+    assert s.table_menu.is_none()
+    assert layout_is_hidden(s.settings.value.repo_table, "description")
+
+    // 点击“自动宽度”切换并关闭
+    let _ = s.open_repo_header_menu("name", 0.0, 0.0)
+    let _ = s.table_menu_click(7u64, false)
+    assert !s.settings.value.repo_table.auto_width
+
+    // 行菜单复制动作产生 CopyText + Toast
+    let _ = s.open_repo_row_menu(0u64, .Some("name"), 20.0, 30.0)
+    assert s.table_menu.is_some()
+    let copy_effects = s.table_menu_click(3u64, true)
+    let _ = copy_effects
+    // 第 3 项是“复制”分组入口（非 sub 点击打开子菜单）
+    let _ = s.open_repo_row_menu(0u64, .None, 20.0, 30.0)
+    let effects = s.table_menu_click(3u64, false)
+    let _ = effects
+    assert s.table_menu.is_some()
+    let sub_effects = s.table_menu_click(1u64, true)
+    assert s.table_menu.is_none()
+    assert sub_effects.len() == 2u64
+    match sub_effects[0] {
+        .CopyText(t) => assert t == "rust-lang/sample-repo-001",
+        _ => assert false,
+    }
+    assert s.toast.is_some()
+    }
+}

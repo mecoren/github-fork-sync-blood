@@ -1,0 +1,27 @@
+namespace gfs_core;
+
+test "format masks tokens like the reference" {
+    assert mask_token("") == "—"
+    assert mask_token("short") == "•••••"
+    assert mask_token("ghp_1234567890abcdef") == "ghp_••••cdef"
+}
+
+test "format labels github and generic homepages" {
+    assert homepage_label("https://github.com/owner/repo") == .Some("owner/repo")
+    assert homepage_label("https://github.com/owner/repo/tree/main") == .Some("owner/repo")
+    assert homepage_label("https://www.example.com/docs") == .Some("example.com")
+    assert homepage_label("http://example.com:8080/x") == .Some("example.com")
+    assert homepage_label("not a url") == .None
+    assert homepage_label("ftp://example.com") == .None
+    assert homepage_label("https://github.com/onlyone") == .Some("github.com")
+}
+
+test "format renders chinese relative times and absolute utc" {
+    let now: i64 = 1_700_000_000i64
+    assert relative_time(now - 10i64, now) == "刚刚"
+    assert relative_time(now - 180i64, now) == "3 分钟前"
+    assert relative_time(now - 18_000i64, now) == "5 小时前"
+    assert relative_time(now - 172_800i64, now) == "2 天前"
+    assert relative_time(now + 100i64, now) == "刚刚"
+    assert absolute_time(1_700_000_000i64) == "2023-11-14 22:13"
+}

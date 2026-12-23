@@ -1,0 +1,760 @@
+namespace gfs_core;
+
+// ---------------------------------------------------------------------------
+// 测试辅助（全部基于 GfsHttp.Stub 离线执行，绝不发起真实网络请求）
+// ---------------------------------------------------------------------------
+
+priv fn ght_repos_page_json(count: u64, first_id: u64) -> str {
+    let buf: Vec<u8> = []
+    buf.push_str("[")
+    for i in 0u64..count {
+        if i > 0u64 { buf.push_str(",") }
+        let id = first_id + i
+        buf.push_str("{\"id\":")
+        buf.push_str("${id}")
+        buf.push_str(",\"full_name\":\"o${id}/r${id}\",\"name\":\"r${id}\",\"owner\":{\"login\":\"o${id}\"},\"fork\":true,\"default_branch\":\"main\"}")
+    }
+    buf.push_str("]")
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn ght_repo_status_detail(s: RepoStatus) -> str {
+    match s.detail {
+        .Some(d) => d.clone(),
+        .None => "",
+    }
+}
+
+priv fn ght_expect_list_error(r: Result<Vec<RepoRow>, ApiError>) -> ApiError {
+    match r {
+        .Ok(_) => {
+            assert false
+            ApiError {}
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+priv fn ght_expect_opt_i64_error(r: Result<Option<i64>, ApiError>) -> ApiError {
+    match r {
+        .Ok(_) => {
+            assert false
+            ApiError {}
+        },
+        .Err(e) => e.clone(),
+    }
+}
+
+priv const GHT_PAGE1: str = "/user/repos?affiliation=owner&sort=updated&per_page=100&page=1";
+
+// ---------------------------------------------------------------------------
+// 1. github_list_repos
+// ---------------------------------------------------------------------------
+
+test "github list repos maps dto fields and serde defaults" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        let buf: Vec<u8> = []
+        buf.push_str("[{\"id\":42,\"full_name\":\"owner/repo\",\"name\":\"repo\",\"owner\":{\"login\":\"owner\"},\"fork\":true,\"description\":\"desc\",\"homepage\":\"  \",\"default_branch\":\"main\",\"parent\":{\"full_name\":\"up/repo\",\"default_branch\":\"trunk\"},\"html_url\":\"https://github.com/owner/repo\",\"private\":true,\"archived\":true,\"stargazers_count\":7,\"language\":\"Rust\"}")
+        buf.push_str(",{\"id\":43,\"full_name\":\"o2/r2\",\"name\":\"r2\",\"owner\":{\"login\":\"o2\"}}")
+        buf.push_str(",{\"id\":44,\"full_name\":\"o3/r3\",\"name\":\"r3\",\"owner\":{\"login\":\"o3\"},\"homepage\":\"https://example.com\",\"description\":null,\"language\":null}]")
+        let body = std.text.from_utf8_lossy(buf.view_of())
+        GfsHttpStubCtrl.on_ok("GET", GHT_PAGE1, 200u16, body, "")
+
+        let rows = github_list_repos("tok-123")?
+        assert rows.len() == 3u64
+
+        let r0 = rows[0]
+        assert r0.id == 42u64
+        assert r0.full_name == "owner/repo"
+        assert r0.owner == "owner"
+        assert r0.name == "repo"
+        assert r0.fork
+        assert r0.description == "desc"
+        assert r0.homepage == .None
+        assert r0.default_branch == "main"
+        assert r0.parent_full_name == .Some("up/repo")
+        assert r0.parent_default_branch == .Some("trunk")
+        assert r0.html_url == "https://github.com/owner/repo"
+        assert r0.private
+        assert r0.archived
+        assert r0.stars == 7u64
+        assert r0.language == .Some("Rust")
+        assert r0.latest_commit_at == .None
+
+        let r1 = rows[1]
+        assert !r1.fork
+        assert r1.description == ""
+        assert r1.homepage == .None
+        assert r1.default_branch == ""
+        assert r1.parent_full_name == .None
+        assert r1.parent_default_branch == .None
+        assert r1.html_url == ""
+        assert !r1.private
+        assert !r1.archived
+        assert r1.stars == 0u64
+        assert r1.language == .None
+        assert r1.latest_commit_at == .None
+
+        assert rows[2].homepage == .Some("https://example.com")
+        assert rows[2].description == ""
+        assert rows[2].language == .None
+
+        assert GfsHttpStubCtrl.request_count() == 1u64
+        let reqs = GfsHttpStubCtrl.requests()
+        assert reqs[0].path == GHT_PAGE1
+        assert reqs[0].token == "tok-123"
+    }
+}
+
+test "github list repos paginates two pages and stops below 100" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        GfsHttpStubCtrl.on_ok("GET", GHT_PAGE1, 200u16, ght_repos_page_json(100u64, 1u64), "")
+        let p2 = "/user/repos?affiliation=owner&sort=updated&per_page=100&page=2"
+        GfsHttpStubCtrl.on_ok("GET", p2, 200u16, ght_repos_page_json(42u64, 101u64), "")
+
+        let rows = github_list_repos("tok")?
+        assert rows.len() == 142u64
+        assert rows[0].id == 1u64
+        assert rows[141].id == 142u64
+
+        let reqs = GfsHttpStubCtrl.requests()
+        assert reqs.len() == 2u64
+        assert reqs[0].path == GHT_PAGE1
+        assert reqs[1].path == p2
+    }
+}
+
+test "github list repos stops at page 100 cap" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        for p in 1u64..101u64 {
+            let path = "/user/repos?affiliation=owner&sort=updated&per_page=100&page=${p}"
+            GfsHttpStubCtrl.on_ok("GET", path, 200u16, ght_repos_page_json(100u64, (p - 1u64) * 100u64 + 1u64), "")
+        }
+        let rows = github_list_repos("tok")?
+        assert rows.len() == 10000u64
+        assert rows[9999].id == 10000u64
+        assert GfsHttpStubCtrl.request_count() == 100u64
+        let reqs = GfsHttpStubCtrl.requests()
+        assert reqs[99].path == "/user/repos?affiliation=owner&sort=updated&per_page=100&page=100"
+    }
+}
+
+test "github list repos maps 401 403 messages and network failure" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        GfsHttpStubCtrl.on_ok("GET", GHT_PAGE1, 401u16, "{\"message\":\"Bad credentials\"}", "")
+        let e1 = ght_expect_list_error(try github_list_repos("tok"))
+        assert e1.status == .Some(401u16)
+        assert e1.message == "Bad credentials"
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", GHT_PAGE1, 401u16, "{}", "")
+        let e2 = ght_expect_list_error(try github_list_repos("tok"))
+        assert e2.status == .Some(401u16)
+        assert e2.message == "Token 无效或已过期"
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", GHT_PAGE1, 403u16, "{\"message\":\"Resource not accessible by integration\"}", "")
+        let e3 = ght_expect_list_error(try github_list_repos("tok"))
+        assert e3.status == .Some(403u16)
+        assert e3.message == "Resource not accessible by integration"
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_fail("GET", GHT_PAGE1, .Network, "连接被重置")
+        let e4 = ght_expect_list_error(try github_list_repos("tok"))
+        assert e4.status == .None
+        assert e4.message == "网络请求失败"
+        assert e4.detail == "无法连接 api.github.com：连接被重置"
+    }
+}
+
+test "github list repos rejects malformed or missing required json fields" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        GfsHttpStubCtrl.on_ok("GET", GHT_PAGE1, 200u16, "not json", "")
+        let e1 = ght_expect_list_error(try github_list_repos("tok"))
+        assert e1.status == .Some(200u16)
+        assert e1.message == "GitHub 返回了无法解析的数据"
+        assert !e1.detail.is_empty()
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", GHT_PAGE1, 200u16, "[{\"full_name\":\"o/r\"}]", "")
+        let e2 = ght_expect_list_error(try github_list_repos("tok"))
+        assert e2.message == "GitHub 返回了无法解析的数据"
+
+        // ParentDto 的 full_name 与 default_branch 在参考 serde 中均为必填
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", GHT_PAGE1, 200u16, "[{\"id\":1,\"full_name\":\"o/r\",\"name\":\"r\",\"owner\":{\"login\":\"o\"},\"parent\":{\"full_name\":\"up/r\"}}]", "")
+        let e3 = ght_expect_list_error(try github_list_repos("tok"))
+        assert e3.message == "GitHub 返回了无法解析的数据"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. github_latest_commit_at
+// ---------------------------------------------------------------------------
+
+test "github latest commit prefers committer falls back to author and encodes branch" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        let cache = CommitCache {}
+        assert cache.entries.len() == 0u64
+        let entry_default = CommitCacheEntry {}
+        assert entry_default.etag == "" && entry_default.committed_at == .None
+
+        let branch = "feature/a b~é"
+        let path = "/repos/o/r/commits?per_page=1&sha=feature%2Fa%20b~%C3%A9"
+        let body = "[{\"commit\":{\"author\":{\"date\":\"2026-12-01T10:00:00Z\"},\"committer\":{\"date\":\"2026-12-02T10:00:00Z\"}}}]"
+        GfsHttpStubCtrl.on_ok("GET", path, 200u16, body, "\"abc\"")
+
+        let got1 = github_latest_commit_at("tok", "o/r", branch, mut cache)?
+        let expected1 = std.time.parse_rfc3339("2026-12-02T10:00:00Z")?.ns / 1_000_000_000i64
+        assert got1 == .Some(expected1)
+        assert cache.entries.len() == 1u64
+        assert cache.entries[0].full_name == "o/r"
+        assert cache.entries[0].branch == branch
+        assert cache.entries[0].etag == "\"abc\""
+        assert cache.entries[0].committed_at == .Some(expected1)
+
+        // 缺 committer 时回退 author.date；branch 为空不带 sha 参数
+        GfsHttpStubCtrl.clear_routes()
+        let path2 = "/repos/o/r/commits?per_page=1"
+        GfsHttpStubCtrl.on_ok("GET", path2, 200u16, "[{\"commit\":{\"author\":{\"date\":\"2026-12-01T10:00:00Z\"}}}]", "\"author-etag\"")
+        let got2 = github_latest_commit_at("tok", "o/r", "", mut cache)?
+        let expected2 = std.time.parse_rfc3339("2026-12-01T10:00:00Z")?.ns / 1_000_000_000i64
+        assert got2 == .Some(expected2)
+        let reqs2 = GfsHttpStubCtrl.requests()
+        assert reqs2[1].path == path2
+
+        // 日期本身无法解析时返回 None（参考 .ok()），但 JSON 合法仍缓存 etag
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", path2, 200u16, "[{\"commit\":{\"committer\":{\"date\":\"not-a-date\"}}}]", "\"bad-date-etag\"")
+        let got3 = github_latest_commit_at("tok", "o/r", "", mut cache)?
+        assert got3 == .None
+        // 第一次缓存键是 feature 分支，第二、三次键是空分支，因此 entries[1] 才是被更新的条目
+        assert cache.entries.len() == 2u64
+        assert cache.entries[0].etag == "\"abc\""
+        assert cache.entries[1].etag == "\"bad-date-etag\""
+        assert cache.entries[1].committed_at == .None
+    }
+}
+
+test "github latest commit sends cached etag and handles 304 and empty array" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        let cache = CommitCache {}
+        let path = "/repos/o/r/commits?per_page=1&sha=main"
+        let body = "[{\"commit\":{\"committer\":{\"date\":\"2023-11-14T22:13:20Z\"}}}]"
+        GfsHttpStubCtrl.on_ok("GET", path, 200u16, body, "\"etag-1\"")
+
+        let first = github_latest_commit_at("tok", "o/r", "main", mut cache)?
+        assert first == .Some(1700000000i64)
+        assert cache.entries.len() == 1u64
+
+        // Stub 同 path 只命中首条路由，因此清空路由再注册 304 模拟条件请求响应
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", path, 304u16, "", "")
+        let second = github_latest_commit_at("tok", "o/r", "main", mut cache)?
+        assert second == .Some(1700000000i64)
+        let calls = GfsHttpStubCtrl.requests()
+        assert calls.len() == 2u64
+        assert calls[0].etag == ""
+        assert calls[1].etag == "\"etag-1\""
+        // 304 不改写缓存 etag
+        assert cache.entries[0].etag == "\"etag-1\""
+
+        // 空数组返回 None，并更新缓存中的 committed_at 为 None
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", path, 200u16, "[]", "\"etag-empty\"")
+        let third = github_latest_commit_at("tok", "o/r", "main", mut cache)?
+        assert third == .None
+        assert cache.entries[0].etag == "\"etag-empty\""
+        assert cache.entries[0].committed_at == .None
+
+        // 缓存存在但 committed_at 为 None 时，304 返回 None
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", path, 304u16, "", "")
+        assert github_latest_commit_at("tok", "o/r", "main", mut cache)? == .None
+
+        // 无缓存时收到 304 也返回 None（参考分支）；注册与该分支匹配的请求路径
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", "/repos/o/r/commits?per_page=1&sha=other", 304u16, "", "")
+        let fresh = CommitCache {}
+        assert github_latest_commit_at("tok", "o/r", "other", mut fresh)? == .None
+    }
+}
+
+test "github latest commit without cache 304 branch explicitly none" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        // 无缓存且分支非 main，确保请求不带 If-None-Match 但服务端仍回 304
+        let path = "/repos/o/r/commits?per_page=1&sha=topic"
+        GfsHttpStubCtrl.on_ok("GET", path, 304u16, "", "")
+        let cache = CommitCache {}
+        let got = github_latest_commit_at("tok", "o/r", "topic", mut cache)?
+        assert got == .None
+        assert cache.entries.len() == 0u64
+        let reqs = GfsHttpStubCtrl.requests()
+        assert reqs[0].etag == ""
+    }
+}
+
+test "github latest commit maps http error network error and bad json" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        let path = "/repos/o/r/commits?per_page=1&sha=main"
+        GfsHttpStubCtrl.on_ok("GET", path, 404u16, "{\"message\":\"Not Found\"}", "")
+        let cache = CommitCache {}
+        let e1 = ght_expect_opt_i64_error(try github_latest_commit_at("tok", "o/r", "main", mut cache))
+        assert e1.status == .Some(404u16)
+        assert e1.message == "Not Found"
+        assert cache.entries.len() == 0u64
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", path, 200u16, "[{bad", "\"etag-bad\"")
+        let e2 = ght_expect_opt_i64_error(try github_latest_commit_at("tok", "o/r", "main", mut cache))
+        assert e2.status == .Some(200u16)
+        assert e2.message == "GitHub 返回了无法解析的数据"
+        assert cache.entries.len() == 0u64
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_fail("GET", path, .Timeout, "timed out")
+        let e3 = ght_expect_opt_i64_error(try github_latest_commit_at("tok", "o/r", "main", mut cache))
+        assert e3.status == .None
+        assert e3.message == "网络请求失败"
+        assert e3.detail.contains("timed out")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. parent_of / compare / merge_upstream
+// ---------------------------------------------------------------------------
+
+test "github parent of parses parent null and http errors" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        GfsHttpStubCtrl.on_ok("GET", "/repos/me/fork", 200u16, "{\"parent\":{\"full_name\":\"up/repo\",\"default_branch\":\"trunk\"}}", "")
+        let p = github_parent_of("tok", "me/fork")?
+        match p {
+            .Some(pair) => {
+                assert pair.0 == "up/repo"
+                assert pair.1 == "trunk"
+            },
+            .None => assert false,
+        }
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", "/repos/me/solo", 200u16, "{\"id\":1,\"parent\":null}", "")
+        assert github_parent_of("tok", "me/solo")? == .None
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", "/repos/me/missing", 404u16, "{\"message\":\"Not Found\"}", "")
+        let r: Result<Option<(str, str)>, ApiError> = try github_parent_of("tok", "me/missing")
+        match r {
+            .Err(e) => assert e.status == .Some(404u16),
+            .Ok(_) => assert false,
+        }
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", "/repos/me/bad", 200u16, "{\"parent\":{\"full_name\":42}}", "")
+        let r2: Result<Option<(str, str)>, ApiError> = try github_parent_of("tok", "me/bad")
+        match r2 {
+            .Err(e) => assert e.message == "GitHub 返回了无法解析的数据",
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "github compare parses behind ahead defaults and error" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        let path = "/repos/up/repo/compare/trunk...me:main"
+        GfsHttpStubCtrl.on_ok("GET", path, 200u16, "{\"behind_by\":3,\"ahead_by\":2}", "")
+        let (b1, a1) = github_compare("tok", "up/repo", "trunk", "me", "main")?
+        assert b1 == 3u64 && a1 == 2u64
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", path, 200u16, "{}", "")
+        let (b2, a2) = github_compare("tok", "up/repo", "trunk", "me", "main")?
+        assert b2 == 0u64 && a2 == 0u64
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", path, 409u16, "{\"message\":\"no merge base\"}", "")
+        let r: Result<(u64, u64), ApiError> = try github_compare("tok", "up/repo", "trunk", "me", "main")
+        match r {
+            .Err(e) => {
+                assert e.status == .Some(409u16)
+                assert e.message == "no merge base"
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "github merge upstream posts exact json and parses merge type" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        let path = "/repos/o/r/merge-upstream"
+        GfsHttpStubCtrl.on_ok("POST", path, 202u16, "{\"merge_type\":\"merge\"}", "")
+        let branch = "rel\"ease"
+        let mt = github_merge_upstream("tok", "o/r", branch)?
+        assert mt == .Some("merge")
+        let reqs = GfsHttpStubCtrl.requests()
+        assert reqs[0].method_str() == "POST"
+        assert reqs[0].path == path
+        assert reqs[0].token == "tok"
+        assert reqs[0].body == "{\"branch\":${std.json.encode(branch)}}"
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("POST", path, 200u16, "{\"merge_type\":null}", "")
+        assert github_merge_upstream("tok", "o/r", "main")? == .None
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("POST", path, 200u16, "{}", "")
+        assert github_merge_upstream("tok", "o/r", "main")? == .None
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("POST", path, 422u16, "bad", "")
+        let r: Result<Option<str>, ApiError> = try github_merge_upstream("tok", "o/r", "main")
+        match r {
+            .Err(e) => {
+                assert e.status == .Some(422u16)
+                assert e.message == "GitHub 请求失败（HTTP 422）"
+            },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. github_error_from_response 与 github_api_error_from_resp
+// ---------------------------------------------------------------------------
+
+test "github error blocked repository is not reported as rate limit" {
+    let headers: [(str, str)] = [
+        ("X-RateLimit-Remaining", "4772"),
+        ("X-RateLimit-Reset", "1700000000"),
+        ("retry-after", "30"),
+    ]
+    let e = github_error_from_response(403u16, headers, "{\"message\":\"Repository access blocked\"}", 28800i64)
+    assert e.status == .Some(403u16)
+    assert e.message == "仓库访问被 GitHub 拦截"
+    assert e.message.contains("拦截")
+    assert e.detail.contains("Repository access blocked")
+    assert !e.detail.contains("剩余 API 额度")
+    assert !e.detail.contains("额度重置：")
+    assert !e.detail.contains("30 秒")
+    assert e.detail == "GitHub 返回：Repository access blocked\n该仓库或其上游仓库被限制访问，也可能是组织限制了第三方应用。\n这不是 API 额度问题，等待额度重置不会恢复；请在浏览器打开该仓库确认。"
+}
+
+test "github error legal block 451 uses blocked message" {
+    let headers: [(str, str)] = []
+    let e = github_error_from_response(451u16, headers, "{\"message\":\"Unavailable For Legal Reasons\"}", 0i64)
+    assert e.status == .Some(451u16)
+    assert e.message.contains("拦截")
+    assert e.detail.contains("GitHub 返回：Repository access blocked")
+}
+
+test "github error primary rate limit formats reset with local offset" {
+    let headers: [(str, str)] = [
+        ("x-ratelimit-remaining", " 0 "),
+        ("X-RATELIMIT-RESET", "1700000000"),
+    ]
+    let e0 = github_error_from_response(403u16, headers, "{\"message\":\"API rate limit exceeded for user ID 1.\"}", 0i64)
+    assert e0.message == "API 配额已用尽"
+    assert e0.detail.contains("剩余 API 额度：0")
+    assert e0.detail.contains("额度重置：")
+    assert e0.detail == "剩余 API 额度：0\n额度重置：2023-11-14 22:13"
+    assert !e0.detail.ends_with("\n")
+
+    let e8 = github_error_from_response(403u16, headers, "{\"message\":\"API rate limit exceeded\"}", 28800i64)
+    assert e8.detail == "剩余 API 额度：0\n额度重置：2023-11-15 06:13"
+
+    let no_reset: [(str, str)] = [("x-ratelimit-remaining", "0")]
+    let e_nr = github_error_from_response(403u16, no_reset, "{}", 0i64)
+    assert e_nr.message == "API 配额已用尽"
+    assert e_nr.detail == "剩余 API 额度：0\n请等待配额窗口重置后重试。"
+
+    // remaining 非 0 但 message 命中主限流信号时仍判主限流并展示剩余额度
+    let some_left: [(str, str)] = [("x-ratelimit-remaining", "42")]
+    let e_msg = github_error_from_response(403u16, some_left, "{\"message\":\"API rate limit exceeded\"}", 0i64)
+    assert e_msg.message == "API 配额已用尽"
+    assert e_msg.detail.contains("剩余 API 额度：42")
+    assert e_msg.detail.contains("请等待配额窗口重置后重试。")
+}
+
+test "github error secondary rate limit retry after and fallback" {
+    let headers: [(str, str)] = [
+        ("x-ratelimit-remaining", "4772"),
+        ("Retry-After", "30"),
+    ]
+    let e = github_error_from_response(403u16, headers, "{\"message\":\"You have exceeded a secondary rate limit.\"}", 0i64)
+    assert e.status == .Some(403u16)
+    assert e.message == "请求过于频繁"
+    assert e.detail.contains("GitHub 次级限流（请求过于频繁），与剩余额度无关。")
+    assert e.detail.contains("请等待 30 秒后重试。")
+    assert e.detail == "GitHub 次级限流（请求过于频繁），与剩余额度无关。\n请等待 30 秒后重试。"
+    assert !e.detail.contains("剩余 API 额度")
+
+    let empty_headers: [(str, str)] = []
+    let e429 = github_error_from_response(429u16, empty_headers, "{}", 0i64)
+    assert e429.message == "请求过于频繁"
+    assert e429.detail == "GitHub 次级限流（请求过于频繁），与剩余额度无关。\n请至少等待 1 分钟后重试。"
+}
+
+test "github error preserves raw message and default status messages" {
+    let headers: [(str, str)] = []
+    assert github_error_from_response(403u16, headers, "{\"message\":\"Resource not accessible by integration\"}", 0i64).message == "Resource not accessible by integration"
+    assert github_error_from_response(409u16, headers, "{\"message\":\"Merge conflict\"}", 0i64).message == "Merge conflict"
+    assert github_error_from_response(401u16, headers, "{}", 0i64).message == "Token 无效或已过期"
+    assert github_error_from_response(403u16, headers, "{}", 0i64).message == "没有权限访问该资源"
+    assert github_error_from_response(404u16, headers, "{\"message\":\"\"}", 0i64).message == "仓库不存在或不可访问"
+    assert github_error_from_response(409u16, headers, "not json", 0i64).message == "与上游存在合并冲突"
+    let e500 = github_error_from_response(500u16, headers, "<html>oops</html>", 0i64)
+    assert e500.status == .Some(500u16)
+    assert e500.message == "GitHub 请求失败（HTTP 500）"
+    assert e500.detail == ""
+
+    // documentation_url 非空时写入 detail 首行
+    let e_doc = github_error_from_response(403u16, headers, "{\"message\":\"Resource not accessible by integration\",\"documentation_url\":\"https://docs.github.com/rest\"}", 0i64)
+    assert e_doc.message == "Resource not accessible by integration"
+    assert e_doc.detail == "文档：https://docs.github.com/rest"
+
+    let rl_headers: [(str, str)] = [("x-ratelimit-remaining", "0")]
+    let e_doc_rl = github_error_from_response(403u16, rl_headers, "{\"documentation_url\":\"https://docs.github.com\"}", 0i64)
+    assert e_doc_rl.detail.starts_with("文档：https://docs.github.com\n剩余 API 额度：0")
+}
+
+test "github api error from resp wrapper reads headers and body" {
+    let resp = GfsHttpResp {
+        status: 403u16,
+        headers: [("ETag", "x"), ("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1700000000")],
+        body: std.bytes.of_str("{\"message\":\"API rate limit exceeded\"}"),
+    }
+    let e = github_api_error_from_resp(resp, 0i64)
+    assert e.status == .Some(403u16)
+    assert e.message == "API 配额已用尽"
+    assert e.detail == "剩余 API 额度：0\n额度重置：2023-11-14 22:13"
+}
+
+// ---------------------------------------------------------------------------
+// 5. github_check_one
+// ---------------------------------------------------------------------------
+
+priv fn ght_check_row(with_parent: bool) -> RepoRow {
+    RepoRow {
+        id: 7u64,
+        full_name: "me/fork",
+        owner: "me",
+        name: "fork",
+        fork: true,
+        default_branch: "main",
+        parent_full_name: if with_parent { .Some("up/repo") } else { .None },
+        parent_default_branch: if with_parent { .Some("trunk") } else { .None },
+    }
+}
+
+test "github check one uses cached parent fields and maps compare states" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        let path = "/repos/up/repo/compare/trunk...me:main"
+        GfsHttpStubCtrl.on_ok("GET", path, 200u16, "{\"behind_by\":5,\"ahead_by\":2}", "")
+        let s1 = github_check_one("tok", ght_check_row(true))
+        assert s1.kind == .Behind
+        assert s1.behind == 5u64 && s1.ahead == 2u64
+        assert s1.text == "落后 5 个提交 · 领先 2"
+        // 已有 parent 信息时绝不请求 /repos/{full_name}
+        assert GfsHttpStubCtrl.request_count() == 1u64
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", path, 200u16, "{\"behind_by\":0,\"ahead_by\":3}", "")
+        let s2 = github_check_one("tok", ght_check_row(true))
+        assert s2.kind == .Ahead && s2.ahead == 3u64
+        assert s2.text == "领先 3 个提交"
+        assert GfsHttpStubCtrl.request_count() == 2u64
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", path, 200u16, "{\"behind_by\":0,\"ahead_by\":0}", "")
+        let s3 = github_check_one("tok", ght_check_row(true))
+        assert s3.kind == .Latest && s3.text == "已是最新"
+        assert GfsHttpStubCtrl.request_count() == 3u64
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", path, 409u16, "{\"message\":\"no merge base\"}", "")
+        let s4 = github_check_one("tok", ght_check_row(true))
+        assert s4.kind == .Problem
+        assert s4.text == "检查失败"
+        assert ght_repo_status_detail(s4).contains("no merge base")
+        assert GfsHttpStubCtrl.request_count() == 4u64
+    }
+}
+
+test "github check one falls back to parent_of and maps parent failures" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        GfsHttpStubCtrl.on_ok("GET", "/repos/me/fork", 200u16, "{\"parent\":{\"full_name\":\"up/base\",\"default_branch\":\"develop\"}}", "")
+        GfsHttpStubCtrl.on_ok("GET", "/repos/up/base/compare/develop...me:main", 200u16, "{\"behind_by\":1}", "")
+        let s1 = github_check_one("tok", ght_check_row(false))
+        assert s1.kind == .Behind && s1.behind == 1u64
+        assert GfsHttpStubCtrl.request_count() == 2u64
+
+        // parent_of 404：特定“父仓库不可用”提示，且不再请求 compare
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.clear_requests()
+        GfsHttpStubCtrl.on_ok("GET", "/repos/me/fork", 404u16, "{\"message\":\"Not Found\"}", "")
+        let s404 = github_check_one("tok", ght_check_row(false))
+        assert s404.kind == .Problem
+        assert s404.text == "父仓库不可用"
+        assert ght_repo_status_detail(s404) == "无法获取上游父仓库信息。可能上游仓库已被删除、已转为私有，或当前 Token 没有访问权限。"
+        assert GfsHttpStubCtrl.request_count() == 1u64
+
+        // 非 Fork（parent 为 null）：另一条特定 detail
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", "/repos/me/fork", 200u16, "{\"parent\":null}", "")
+        let s_none = github_check_one("tok", ght_check_row(false))
+        assert s_none.kind == .Problem
+        assert s_none.text == "父仓库不可用"
+        assert ght_repo_status_detail(s_none) == "该仓库不是 Fork，或 GitHub 没有返回上游父仓库信息。"
+
+        // parent_of 其他错误（如网络错误）：检查失败 + display 文本
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_fail("GET", "/repos/me/fork", .Network, "dns failed")
+        let s_net = github_check_one("tok", ght_check_row(false))
+        assert s_net.kind == .Problem
+        assert s_net.text == "检查失败"
+        assert ght_repo_status_detail(s_net).contains("网络请求失败")
+        assert ght_repo_status_detail(s_net).contains("dns failed")
+
+        // 只有一个 parent 字段缓存时仍回退查询完整 parent_of
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("GET", "/repos/me/fork", 200u16, "{\"parent\":null}", "")
+        let partial = RepoRow {
+            full_name: "me/fork",
+            owner: "me",
+            default_branch: "main",
+            parent_full_name: .Some("up/base"),
+            parent_default_branch: .None,
+        }
+        let s_part = github_check_one("tok", partial)
+        assert s_part.text == "父仓库不可用"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. github_sync_one
+// ---------------------------------------------------------------------------
+
+test "github sync one maps merge types and conflict and failure" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        let path = "/repos/o/r/merge-upstream"
+        let row = RepoRow { id: 1u64, full_name: "o/r", owner: "o", default_branch: "main" }
+
+        GfsHttpStubCtrl.on_ok("POST", path, 200u16, "{\"merge_type\":\"none\"}", "")
+        match github_sync_one("tok", row) {
+            .Latest => (),
+            _ => assert false,
+        }
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("POST", path, 200u16, "{\"merge_type\":\"merge\"}", "")
+        match github_sync_one("tok", row) {
+            .Updated { text } => assert text == "已同步（合并提交）",
+            _ => assert false,
+        }
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("POST", path, 200u16, "{\"merge_type\":\"fast-forward\"}", "")
+        match github_sync_one("tok", row) {
+            .Updated { text } => assert text == "已同步",
+            _ => assert false,
+        }
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("POST", path, 200u16, "{\"merge_type\":null}", "")
+        match github_sync_one("tok", row) {
+            .Updated { text } => assert text == "已同步",
+            _ => assert false,
+        }
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("POST", path, 409u16, "{\"message\":\"Merge conflict\"}", "")
+        match github_sync_one("tok", row) {
+            .Conflict => (),
+            _ => assert false,
+        }
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_ok("POST", path, 403u16, "{\"message\":\"Forbidden\"}", "")
+        match github_sync_one("tok", row) {
+            .Failed { error } => {
+                assert error.status == .Some(403u16)
+                assert error.message == "Forbidden"
+            },
+            _ => assert false,
+        }
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.on_fail("POST", path, .Network, "offline")
+        match github_sync_one("tok", row) {
+            .Failed { error } => {
+                assert error.status == .None
+                assert error.message == "网络请求失败"
+            },
+            _ => assert false,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. github_latest_commit_batch
+// ---------------------------------------------------------------------------
+
+test "github latest commit batch mixes 200 304 404 and transport errors in order" {
+    provide { GfsHttp.Stub(GfsHttpStubConfig {}) } {
+        let cache = CommitCache {}
+        // 先预热 dev 分支缓存，供批量请求命中 304
+        let dev_path = "/repos/o/r/commits?per_page=1&sha=dev"
+        GfsHttpStubCtrl.on_ok("GET", dev_path, 200u16, "[{\"commit\":{\"committer\":{\"date\":\"2023-11-15T00:00:00Z\"}}}]", "\"dev-etag\"")
+        let warm = github_latest_commit_at("tok", "o/r", "dev", mut cache)?
+        assert warm.is_some()
+
+        GfsHttpStubCtrl.clear_routes()
+        GfsHttpStubCtrl.clear_requests()
+
+        GfsHttpStubCtrl.on_ok("GET", "/repos/o/r/commits?per_page=1&sha=main", 200u16, "[{\"commit\":{\"committer\":{\"date\":\"2023-11-14T22:13:20Z\"}}}]", "\"main-etag\"")
+        GfsHttpStubCtrl.on_ok("GET", dev_path, 304u16, "", "")
+        GfsHttpStubCtrl.on_ok("GET", "/repos/o/r/commits?per_page=1&sha=missing", 404u16, "{\"message\":\"Not Found\"}", "")
+        GfsHttpStubCtrl.on_fail("GET", "/repos/o/r/commits?per_page=1&sha=failed", .Network, "conn reset")
+        GfsHttpStubCtrl.on_ok("GET", "/repos/o/r/commits?per_page=1&sha=empty", 200u16, "[]", "\"empty-etag\"")
+
+        let rows: Vec<RepoRow> = [
+            RepoRow { id: 1u64, full_name: "o/r", default_branch: "main" },
+            RepoRow { id: 2u64, full_name: "o/r", default_branch: "dev" },
+            RepoRow { id: 3u64, full_name: "o/r", default_branch: "missing" },
+            RepoRow { id: 4u64, full_name: "o/r", default_branch: "failed" },
+            RepoRow { id: 5u64, full_name: "o/r", default_branch: "empty" },
+        ]
+        let out = github_latest_commit_batch("tok", rows, mut cache, 4u64)
+        assert out.len() == 5u64
+        assert out[0] == .Some(1700000000i64)
+        assert out[1] == warm
+        assert out[2] == .None
+        assert out[3] == .None
+        assert out[4] == .None
+
+        // 顺序与请求头核对：缓存未命中的不带 etag，304 命中的带 dev-etag
+        assert GfsHttpStubCtrl.request_count() == 5u64
+        let reqs = GfsHttpStubCtrl.requests()
+        assert reqs[0].path == "/repos/o/r/commits?per_page=1&sha=main"
+        assert reqs[0].etag == ""
+        assert reqs[1].path == dev_path
+        assert reqs[1].etag == "\"dev-etag\""
+
+        // 缓存更新：main 写入新 etag，dev 在 304 后保持原 etag 与时间，empty 写入新 etag 与 None
+        assert cache.entries.len() == 3u64
+        let found_main = false
+        let found_dev = false
+        let found_empty = false
+        for e in cache.entries {
+            if e.branch == "main" {
+                found_main = e.etag == "\"main-etag\"" && e.committed_at == .Some(1700000000i64)
+            }
+            if e.branch == "dev" {
+                found_dev = e.etag == "\"dev-etag\"" && e.committed_at == warm
+            }
+            if e.branch == "empty" {
+                found_empty = e.etag == "\"empty-etag\"" && e.committed_at == .None
+            }
+        }
+        assert found_main && found_dev && found_empty
+    }
+}

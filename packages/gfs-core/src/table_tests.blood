@@ -1,0 +1,166 @@
+namespace gfs_core;
+
+priv fn tt_row(id: u64, name: str, fork: bool, description: str, homepage: Option<str>) -> RepoRow {
+    let owner_buf = std.text.Builder.new()
+    owner_buf.push_str("owner")
+    RepoRow {
+        id,
+        full_name: "owner/${name}",
+        owner: "owner",
+        name: name.clone(),
+        fork,
+        description: description.clone(),
+        homepage: homepage.clone(),
+        default_branch: "main",
+        parent_full_name: if fork { .Some("upstream/${name}") } else { .None },
+        parent_default_branch: if fork { .Some("main") } else { .None },
+        html_url: "https://github.com/owner/${name}",
+        stars: 1u64,
+        language: .Some("Rust"),
+        latest_commit_at: .Some(1_700_000_000i64),
+    }
+}
+
+test "table column specs and labels match the reference" {
+    assert default_width("name") == 280.0
+    assert default_width("status") == 130.0
+    assert default_width("updated") == 110.0
+    assert default_width("description") == 240.0
+    assert default_width("homepage") == 110.0
+    assert default_width("other") == 100.0
+    assert min_width("name") == 180.0
+    assert max_width("description") == 800.0
+    assert column_label("name") == "名称"
+    assert column_label("status") == "状态"
+    assert column_label("updated") == "最新提交"
+    assert column_label("description") == "描述"
+    assert column_label("homepage") == "主页"
+    for key in repo_column_keys() {
+        assert !column_description(key).is_empty()
+        assert sort_key_for(key).is_some()
+    }
+    assert sort_key_for("select") == .None
+}
+
+test "table visible keys and reorder preserve hidden slots" {
+    let layout = table_layout_default()
+    assert visible_keys(layout).len() == 5u64
+    layout.hidden.push("description")
+    let keys = visible_keys(layout)
+    assert keys.len() == 4u64
+    assert keys[0] == "name"
+    assert keys[3] == "homepage"
+    assert keys[2] == "updated"
+
+    let order = reordered_order(layout, ["homepage", "status", "updated"])
+    assert order.len() == 5u64
+    assert order[0] == "name"
+    assert order[1] == "homepage"
+    assert order[2] == "status"
+    assert order[3] == "description"
+    assert order[4] == "updated"
+}
+
+test "table cell text and detail text" {
+    let row = tt_row(7u64, "sample", true, "desc", .Some("https://github.com/owner/sample"))
+    let st = status_latest()
+    let c_status = cell_text(row, "status", 1_700_000_000i64, .Some(st))
+    assert c_status == .Some(("状态", "已是最新"))
+    assert cell_text(row, "name", 1_700_000_000i64, .None) == .Some(("名称", "owner/sample"))
+    assert cell_text(row, "updated", 1_700_000_000i64, .None) == .Some(("最新提交", "刚刚"))
+    assert cell_text(row, "description", 1_700_000_000i64, .None) == .Some(("描述", "desc"))
+    assert cell_text(row, "homepage", 1_700_000_000i64, .None) == .Some(("主页", "https://github.com/owner/sample"))
+    assert cell_text(row, "bogus", 1_700_000_000i64, .None) == .None
+
+    let without_time = tt_row(8u64, "sample2", true, "", .None)
+    let r2 = RepoRow {
+        id: 8u64,
+        full_name: "owner/sample2",
+        owner: "owner",
+        name: "sample2",
+        fork: true,
+        default_branch: "main",
+        parent_full_name: .Some("upstream/sample2"),
+        parent_default_branch: .Some("main"),
+        html_url: "https://github.com/owner/sample2",
+    }
+    assert cell_text(r2, "updated", 1_700_000_000i64, .None) == .Some(("最新提交", "—"))
+    let details = repo_details_text(r2, .None)
+    assert details.contains("完整名称：owner/sample2")
+    assert details.contains("上游仓库：upstream/sample2")
+    assert details.contains("状态：未检查")
+    assert details.contains("最新提交：—")
+    assert details.contains("地址：https://github.com/owner/sample2")
+    let _ = without_time
+}
+
+test "table geometry clamps details and computes name fill width" {
+    assert clamp_details_width(1180.0, true, 200.0) == 300.0
+    assert clamp_details_width(1180.0, true, 900.0) <= 560.0
+    assert table_area_width(1180.0, true, true, 348.0) == 1180.0 - 184.0 - 24.0 - 348.0
+    assert table_area_width(1180.0, true, false, 348.0) == 1180.0 - 184.0 - 24.0
+
+    let layout = table_layout_default()
+    assert table_name_width_for(layout, 1200.0) == 280.0
+    layout.full_width = true
+    assert table_name_width_for(layout, 1200.0) == (1200.0 - 36.0 - 590.0)
+    layout.widths.push(("name", 300.0))
+    assert table_name_width_for(layout, 1200.0) == 300.0
+}
+
+test "table segment style steps down and keyboard helpers" {
+    assert segment_style_for_width(1000.0, 1.0) is .Full
+    assert segment_style_for_width(800.0, 1.0) is .WithoutCounts
+    assert segment_style_for_width(520.0, 1.0) is .Icons
+    assert segment_style_shows_label(.Full)
+    assert !segment_style_shows_label(.Icons)
+    assert segment_style_shows_count(.Full)
+    assert !segment_style_shows_count(.WithoutCounts)
+
+    assert step_index(.Some(2u64), 5u64, 1i64) == .Some(3u64)
+    assert step_index(.Some(2u64), 5u64, -1i64) == .Some(1u64)
+    assert step_index(.Some(0u64), 5u64, -1i64) == .Some(0u64)
+    assert step_index(.Some(4u64), 5u64, 1i64) == .Some(4u64)
+    assert step_index(.None, 5u64, 1i64) == .Some(0u64)
+    assert step_index(.None, 5u64, -1i64) == .Some(4u64)
+    assert step_index(.None, 0u64, 1i64) == .None
+    assert step_index(.Some(9u64), 5u64, 1i64) == .Some(0u64)
+
+    assert toggled_detail(.None, false, 7u64) == (.Some(7u64), true)
+    assert toggled_detail(.Some(3u64), false, 7u64) == (.Some(7u64), true)
+    assert toggled_detail(.Some(7u64), true, 7u64) == (.None, false)
+}
+
+test "table data builds cells summaries and relative times" {
+    let rows: Vec<RepoRow> = [
+        tt_row(1u64, "a", true, "first", .Some("https://github.com/owner/a")),
+        tt_row(2u64, "b", false, "", .None),
+    ]
+    let view: Vec<u64> = [1u64, 0u64]
+    let statuses: std.Map<u64, RepoStatus> = std.Map.new<u64, RepoStatus>()
+    statuses.insert(1u64, status_behind(2u64, 1u64))
+    let data = table_data_new(rows.view_of(), view.view_of(), statuses, 1_700_000_100i64)
+    assert data.len() == 2u64
+    assert !data.is_empty()
+    assert data.name_summary == "2 个仓库"
+    assert data.behind_summary == "1 落后"
+    assert data.updated_summary == "1 分钟前"
+
+    let c0 = data.cells[0]
+    assert c0.id == 2u64
+    assert c0.row_id == "repo-row-2"
+    assert c0.checkbox_id == "sync-box-2"
+    assert c0.description == .None
+    assert c0.homepage == .None
+    assert c0.status_text == "未检查"
+    assert c0.status_kind is .Unknown
+    assert c0.updated == "1 分钟前"
+
+    let c1 = data.cells[1]
+    assert c1.fork
+    assert c1.description == .Some("first")
+    assert c1.status_text == "落后 2 个提交 · 领先 1"
+    assert c1.status_kind is .Behind
+    assert c1.homepage == .Some(("owner/a", "https://github.com/owner/a"))
+    assert c1.homepage_id == .Some("homepage-1")
+}

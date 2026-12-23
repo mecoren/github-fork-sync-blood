@@ -1,0 +1,7 @@
+.blood/
+.build/
+dist/
+.screenshots/
+*.log
+check.log
+.zcode/

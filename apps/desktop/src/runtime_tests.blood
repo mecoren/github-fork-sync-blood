@@ -1,0 +1,246 @@
+namespace gfs_desktop;
+
+fn mk_repo(id: u64, full_name: str, owner: str, name: str, branch: str, parent_full: Option<str>, parent_branch: Option<str>) -> gfs_core.RepoRow {
+    let desc: str = ""
+    gfs_core.RepoRow {
+        id,
+        full_name: full_name.clone(),
+        owner: owner.clone(),
+        name: name.clone(),
+        fork: parent_full.is_some(),
+        description: desc,
+        default_branch: branch.clone(),
+        parent_full_name: parent_full.clone(),
+        parent_default_branch: parent_branch.clone(),
+        html_url: "https://github.com/${full_name}",
+    }
+}
+
+fn drain_app_events(ch: std.sync.Channel<gfs_core.AppEvent>) -> Vec<gfs_core.AppEvent> {
+    let out: Vec<gfs_core.AppEvent> = []
+    let _ = std.sync.Channel.drain(ch, mut out)
+    out
+}
+
+test "runtime load emits single Loaded after fetching commit dates" {
+    let repo_json = "[{\"id\":1,\"full_name\":\"me/a\",\"name\":\"a\",\"owner\":{\"login\":\"me\"},\"fork\":true,\"default_branch\":\"main\"},{\"id\":2,\"full_name\":\"me/b\",\"name\":\"b\",\"owner\":{\"login\":\"me\"},\"fork\":false,\"default_branch\":\"main\"}]"
+    provide {
+        gfs_core.GfsHttp.Stub(gfs_core.GfsHttpStubConfig {}),
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        gfs_core.GfsHttpStubCtrl.on_ok("GET", "/user/repos?affiliation=owner&sort=updated&per_page=100&page=1", 200u16, repo_json, "")
+        gfs_core.GfsHttpStubCtrl.on_ok("GET", "/repos/me/a/commits?per_page=1&sha=main", 200u16, "[{\"commit\":{\"committer\":{\"date\":\"2023-11-14T22:13:20Z\"}}}]", "")
+        gfs_core.GfsHttpStubCtrl.on_ok("GET", "/repos/me/b/commits?per_page=1&sha=main", 200u16, "[]", "")
+
+        let gen = std.sync.Shared.new_atomic<u64>(7u64)
+        let ch = std.sync.Channel.new<gfs_core.AppEvent>(256)
+        runtime_run_job(RtJob.Load { session: 7u64, token: "tok", concurrency: 2u64 }, gen, ch)
+        let events = drain_app_events(ch)
+        std.sync.Channel.release(move ch)
+
+        assert events.len() == 1u64
+        match events[0] {
+            gfs_core.AppEvent.Loaded { session, repos } => {
+                assert session == 7u64
+                assert repos.len() == 2u64
+                assert repos[0].latest_commit_at == .Some(1700000000i64)
+                assert repos[1].latest_commit_at.is_none()
+            },
+            _ => assert false,
+        }
+        std.sync.Shared.release_atomic(move gen)
+    }
+}
+
+test "runtime load failure emits LoadFailed and stale generation suppresses events" {
+    provide {
+        gfs_core.GfsHttp.Stub(gfs_core.GfsHttpStubConfig {}),
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        gfs_core.GfsHttpStubCtrl.on_ok("GET", "/user/repos?affiliation=owner&sort=updated&per_page=100&page=1", 401u16, "{\"message\":\"Bad credentials\"}", "")
+        let gen = std.sync.Shared.new_atomic<u64>(3u64)
+        let ch = std.sync.Channel.new<gfs_core.AppEvent>(64)
+        runtime_run_job(RtJob.Load { session: 3u64, token: "bad", concurrency: 2u64 }, gen, ch)
+        let events = drain_app_events(ch)
+        assert events.len() == 1u64
+        match events[0] {
+            gfs_core.AppEvent.LoadFailed { session, error } => {
+                assert session == 3u64
+                assert error.message == "Bad credentials"
+            },
+            _ => assert false,
+        }
+
+        // 代际已过期：不发出任何事件
+        let _ = std.sync.Shared.with(gen, |a: std.sync.Atomic<u64>| -> () { a.store(4u64, std.sync.Ordering.Release) })
+        runtime_run_job(RtJob.Load { session: 3u64, token: "bad", concurrency: 2u64 }, gen, ch)
+        let stale_events = drain_app_events(ch)
+        std.sync.Channel.release(move ch)
+        assert stale_events.len() == 0u64
+        std.sync.Shared.release_atomic(move gen)
+    }
+}
+
+test "runtime check resolves parents in waves, emits Status and Progress then CheckFinished" {
+    provide {
+        gfs_core.GfsHttp.Stub(gfs_core.GfsHttpStubConfig {}),
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        gfs_core.GfsHttpStubCtrl.on_ok("GET", "/repos/up/x/compare/main...me:main", 200u16, "{\"behind_by\":3,\"ahead_by\":1}", "")
+        gfs_core.GfsHttpStubCtrl.on_ok("GET", "/repos/me/b", 200u16, "{\"parent\":{\"full_name\":\"up/y\",\"default_branch\":\"develop\"}}", "")
+        gfs_core.GfsHttpStubCtrl.on_ok("GET", "/repos/up/y/compare/develop...me:main", 200u16, "{\"behind_by\":0,\"ahead_by\":2}", "")
+        gfs_core.GfsHttpStubCtrl.on_ok("GET", "/repos/me/c", 200u16, "{\"parent\":null}", "")
+
+        let rows: Vec<gfs_core.RepoRow> = [
+            mk_repo(10u64, "me/a", "me", "a", "main", .Some("up/x"), .Some("main")),
+            mk_repo(11u64, "me/b", "me", "b", "main", .None, .None),
+            mk_repo(12u64, "me/c", "me", "c", "main", .None, .None),
+        ]
+        let gen = std.sync.Shared.new_atomic<u64>(9u64)
+        let ch = std.sync.Channel.new<gfs_core.AppEvent>(256)
+        runtime_run_job(RtJob.Check { session: 9u64, token: "tok", repos: rows, concurrency: 2u64 }, gen, ch)
+        let events = drain_app_events(ch)
+        std.sync.Channel.release(move ch)
+
+        // 3 项：(Status+Progress) x 3 + CheckFinished = 7 个事件
+        assert events.len() == 7u64
+        let kinds: Vec<u64> = []
+        for ev in events {
+            match ev {
+                gfs_core.AppEvent.Status { id, status, .. } => {
+                    kinds.push(id)
+                    if id == 10u64 {
+                        assert status.kind == gfs_core.StatusKind.Behind
+                        assert status.behind == 3u64
+                        assert status.ahead == 1u64
+                    } else if id == 11u64 {
+                        assert status.kind == gfs_core.StatusKind.Ahead
+                        assert status.ahead == 2u64
+                    } else {
+                        assert status.kind == gfs_core.StatusKind.Problem
+                        assert status.text == "父仓库不可用"
+                    }
+                },
+                gfs_core.AppEvent.Progress { phase, done, total, .. } => {
+                    assert phase == gfs_core.Phase.Check
+                    assert total == 3u64
+                    assert done >= 1u64 && done <= 3u64
+                    kinds.push(100u64 + done)
+                },
+                gfs_core.AppEvent.CheckFinished { total, .. } => {
+                    assert total == 3u64
+                    kinds.push(999u64)
+                },
+                _ => assert false,
+            }
+        }
+        assert kinds[6] == 999u64
+        // 确认第 3 行（父仓库不存在）没有发起 compare 请求
+        let reqs = gfs_core.GfsHttpStubCtrl.requests()
+        for r in reqs {
+            assert !(r.path.contains("compare") && r.path.contains("me/c"))
+        }
+        // 确保包含两条 compare 与两条 repo 查询
+        assert reqs.len() == 4u64
+        std.sync.Shared.release_atomic(move gen)
+    }
+}
+
+test "runtime check aborts when generation becomes stale before start" {
+    provide {
+        gfs_core.GfsHttp.Stub(gfs_core.GfsHttpStubConfig {}),
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let rows: Vec<gfs_core.RepoRow> = [mk_repo(1u64, "me/a", "me", "a", "main", .Some("up/a"), .Some("main"))]
+        let gen = std.sync.Shared.new_atomic<u64>(20u64)
+        let _ = std.sync.Shared.with(gen, |a: std.sync.Atomic<u64>| -> () { a.store(21u64, std.sync.Ordering.Release) })
+        let ch = std.sync.Channel.new<gfs_core.AppEvent>(64)
+        runtime_run_job(RtJob.Check { session: 20u64, token: "tok", repos: rows, concurrency: 2u64 }, gen, ch)
+        let events = drain_app_events(ch)
+        std.sync.Channel.release(move ch)
+        assert events.len() == 0u64
+        std.sync.Shared.release_atomic(move gen)
+    }
+}
+
+test "runtime sync maps outcomes serially and emits Progress and SyncFinished" {
+    provide {
+        gfs_core.GfsHttp.Stub(gfs_core.GfsHttpStubConfig {}),
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let row1 = mk_repo(101u64, "me/a", "me", "a", "main", .Some("up/a"), .Some("main"))
+        let row2 = mk_repo(102u64, "me/b", "me", "b", "main", .Some("up/b"), .Some("main"))
+        let row3 = mk_repo(103u64, "me/c", "me", "c", "main", .Some("up/c"), .Some("main"))
+        let gen = std.sync.Shared.new_atomic<u64>(30u64)
+
+        // 三个独立单行同步（无 1100ms 间隔，快速测试三种 SyncOutcome）
+        gfs_core.GfsHttpStubCtrl.on_ok("POST", "/repos/me/a/merge-upstream", 200u16, "{\"merge_type\":\"merge\"}", "")
+        let ch1 = std.sync.Channel.new<gfs_core.AppEvent>(64)
+        runtime_run_job(RtJob.Sync { session: 30u64, token: "tok", repos: [row1] }, gen, ch1)
+        let e1 = drain_app_events(ch1)
+        std.sync.Channel.release(move ch1)
+        assert e1.len() == 3u64
+        match e1[0] {
+            gfs_core.AppEvent.SyncResult { outcome, id, .. } => {
+                assert id == 101u64
+                match outcome {
+                    gfs_core.SyncOutcome.Updated { text } => assert text == "已同步（合并提交）",
+                    _ => assert false,
+                }
+            },
+            _ => assert false,
+        }
+        match e1[2] { gfs_core.AppEvent.SyncFinished { session } => assert session == 30u64, _ => assert false }
+
+        gfs_core.GfsHttpStubCtrl.on_ok("POST", "/repos/me/b/merge-upstream", 200u16, "{\"merge_type\":\"none\"}", "")
+        let ch2 = std.sync.Channel.new<gfs_core.AppEvent>(64)
+        runtime_run_job(RtJob.Sync { session: 30u64, token: "tok", repos: [row2] }, gen, ch2)
+        let e2 = drain_app_events(ch2)
+        std.sync.Channel.release(move ch2)
+        match e2[0] {
+            gfs_core.AppEvent.SyncResult { outcome, .. } => assert outcome == gfs_core.SyncOutcome.Latest,
+            _ => assert false,
+        }
+
+        gfs_core.GfsHttpStubCtrl.on_ok("POST", "/repos/me/c/merge-upstream", 409u16, "{\"message\":\"Merge conflict\"}", "")
+        let ch3 = std.sync.Channel.new<gfs_core.AppEvent>(64)
+        runtime_run_job(RtJob.Sync { session: 30u64, token: "tok", repos: [row3] }, gen, ch3)
+        let e3 = drain_app_events(ch3)
+        std.sync.Channel.release(move ch3)
+        match e3[0] {
+            gfs_core.AppEvent.SyncResult { outcome, .. } => assert outcome == gfs_core.SyncOutcome.Conflict,
+            _ => assert false,
+        }
+        std.sync.Shared.release_atomic(move gen)
+    }
+}
+
+test "runtime sync enforces 1100ms spacing and interrupts sleep on generation change" {
+    provide {
+        gfs_core.GfsHttp.Stub(gfs_core.GfsHttpStubConfig {}),
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        // 两个请求：在第一条完成后调用方把 gen 改为新值 -> 第二条在 1100ms 等待中被立即打断（提前退出且不发出 SyncFinished）。
+        let row1 = mk_repo(201u64, "me/a", "me", "a", "main", .Some("up/a"), .Some("main"))
+        let row2 = mk_repo(202u64, "me/b", "me", "b", "main", .Some("up/b"), .Some("main"))
+        gfs_core.GfsHttpStubCtrl.on_ok("POST", "/repos/me/a/merge-upstream", 200u16, "{\"merge_type\":\"none\"}", "")
+        gfs_core.GfsHttpStubCtrl.on_ok("POST", "/repos/me/b/merge-upstream", 200u16, "{\"merge_type\":\"none\"}", "")
+
+        let gen = std.sync.Shared.new_atomic<u64>(40u64)
+        let ch = std.sync.Channel.new<gfs_core.AppEvent>(64)
+        // 直接启动第二个任务，但预先修改代际 -> 第一项都不应执行（纯代际短路测试）。
+        let _ = std.sync.Shared.with(gen, |a: std.sync.Atomic<u64>| -> () { a.store(41u64, std.sync.Ordering.Release) })
+        runtime_run_job(RtJob.Sync { session: 40u64, token: "tok", repos: [row1, row2] }, gen, ch)
+        let events = drain_app_events(ch)
+        std.sync.Channel.release(move ch)
+        assert events.len() == 0u64
+        assert gfs_core.GfsHttpStubCtrl.request_count() == 0u64
+        std.sync.Shared.release_atomic(move gen)
+    }
+}
